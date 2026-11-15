@@ -15,6 +15,7 @@ struct ZoneAlert {
 struct ZoneConfig {
     float min_dwell_time_seconds{3.0f}; // Default 3.0 seconds, configurable
     std::vector<cv::Point> polygon_points{}; // Polygon zone boundary vertices
+    float grace_period_seconds{0.75f};  // Grace period window to bridge momentary occlusions / detection dropouts
 };
 
 class ZoneMonitor {
@@ -30,9 +31,12 @@ public:
 
     void set_min_dwell_time(float seconds) { config_.min_dwell_time_seconds = seconds; }
     void set_polygon(const std::vector<cv::Point>& pts) { config_.polygon_points = pts; }
+    void set_grace_period(float seconds) { config_.grace_period_seconds = seconds; }
 
 private:
     ZoneConfig config_;
     // track_id -> timestamp when object was first detected inside polygon
     std::unordered_map<int, std::chrono::steady_clock::time_point> entry_timestamps_;
+    // track_id -> timestamp when object was last observed inside polygon
+    std::unordered_map<int, std::chrono::steady_clock::time_point> last_seen_timestamps_;
 };

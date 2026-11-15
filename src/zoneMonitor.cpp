@@ -14,22 +14,28 @@ std::vector<ZoneAlert> ZoneMonitor::update(const std::vector<TrackedObject>& tra
     }
 
     for (const auto& track : tracks) {
-        // Use bottom-center point of bounding box ("foot-point" of object)
+        // Dual-anchor check: Evaluate both bottom-center (footpoint) and centroid to prevent boundary flicker
         cv::Point2f foot_point(
             static_cast<float>(track.box.x + track.box.width / 2.0f),
             static_cast<float>(track.box.y + track.box.height)
         );
+        cv::Point2f center_point(
+            static_cast<float>(track.box.x + track.box.width / 2.0f),
+            static_cast<float>(track.box.y + track.box.height / 2.0f)
+        );
 
         // cv::pointPolygonTest: returns >= 0 if inside or on edge
-        double dist = cv::pointPolygonTest(config_.polygon_points, foot_point, false);
+        double dist_foot = cv::pointPolygonTest(config_.polygon_points, foot_point, false);
+        double dist_center = cv::pointPolygonTest(config_.polygon_points, center_point, false);
 
-        if (dist >= 0.0) {
+        if (dist_foot >= 0.0 || dist_center >= 0.0) {
             present_in_zone_ids.insert(track.track_id);
 
-            // Record entry timestamp if newly entered
+            // Record entry timestamp if newly entered or previously purged
             if (entry_timestamps_.find(track.track_id) == entry_timestamps_.end()) {
                 entry_timestamps_[track.track_id] = now;
             }
+            last_seen_timestamps_[track.track_id] = now;
 
             auto elapsed_sec = std::chrono::duration<float>(
                 now - entry_timestamps_[track.track_id]
@@ -45,13 +51,24 @@ std::vector<ZoneAlert> ZoneMonitor::update(const std::vector<TrackedObject>& tra
         }
     }
 
-    // Clean up tracks that left the polygon or disappeared
+    // Clean up tracks that left the polygon and exceeded the grace window
     for (auto it = entry_timestamps_.begin(); it != entry_timestamps_.end(); ) {
-        if (present_in_zone_ids.find(it->first) == present_in_zone_ids.end()) {
-            it = entry_timestamps_.erase(it);
-        } else {
-            ++it;
+        int track_id = it->first;
+        if (present_in_zone_ids.find(track_id) == present_in_zone_ids.end()) {
+            auto last_seen_it = last_seen_timestamps_.find(track_id);
+            if (last_seen_it != last_seen_timestamps_.end()) {
+                float absent_sec = std::chrono::duration<float>(now - last_seen_it->second).count();
+                if (absent_sec >= config_.grace_period_seconds) {
+                    last_seen_timestamps_.erase(last_seen_it);
+                    it = entry_timestamps_.erase(it);
+                    continue;
+                }
+            } else {
+                it = entry_timestamps_.erase(it);
+                continue;
+            }
         }
+        ++it;
     }
 
     return active_alerts;

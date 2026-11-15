@@ -1,8 +1,27 @@
 #include "../include/detector.hpp"
+
+#include <iostream>
+#include <fstream>
 #include <stdexcept>
 #include <filesystem>
 #include <algorithm>
 #include <array>
+#include <iomanip>
+
+namespace {
+
+class TRTLogger : public nvinfer1::ILogger {
+public:
+    void log(Severity severity, const char* msg) noexcept override {
+        if (severity <= Severity::kWARNING) {
+            std::cout << "[TensorRT] " << msg << std::endl;
+        }
+    }
+};
+
+static TRTLogger gTRTLogger;
+
+} // anonymous namespace
 
 const std::vector<std::string>& Detector::get_coco_labels() {
     static const std::vector<std::string> coco_labels = {
@@ -20,42 +39,291 @@ const std::vector<std::string>& Detector::get_coco_labels() {
     return coco_labels;
 }
 
+std::string Detector::resolve_engine_candidate(const std::string& path) {
+    if (path.ends_with(".engine") && std::filesystem::exists(path)) {
+        return path;
+    }
+
+    std::filesystem::path p(path);
+    std::string stem = p.stem().string();
+    std::filesystem::path dir = p.parent_path();
+    if (dir.empty()) dir = "models";
+
+    std::vector<std::string> candidates = {
+        (dir / (stem + ".engine")).string(),
+        (dir / (stem + "_f16.engine")).string(),
+        (dir / (stem + "_fp16.engine")).string(),
+        (dir / (stem + "_sm86_fp16.engine")).string()
+    };
+
+    if (stem.find("yolov8n") != std::string::npos) {
+        candidates.push_back((dir / "yolov8n_fp16.engine").string());
+        candidates.push_back((dir / "yolov8n_sm86_fp16.engine").string());
+    } else if (stem.find("yolov8s") != std::string::npos) {
+        candidates.push_back((dir / "yolov8s_fp16.engine").string());
+    }
+
+    for (const auto& cand : candidates) {
+        if (std::filesystem::exists(cand)) {
+            return cand;
+        }
+    }
+
+    if (std::filesystem::exists(path)) {
+        return path;
+    }
+    return "";
+}
+
+std::string Detector::resolve_onnx_candidate(const std::string& model_path, const std::string& explicit_onnx) {
+    if (!explicit_onnx.empty() && std::filesystem::exists(explicit_onnx)) {
+        return explicit_onnx;
+    }
+    if (model_path.ends_with(".onnx") && std::filesystem::exists(model_path)) {
+        return model_path;
+    }
+
+    std::filesystem::path p(model_path);
+    std::string stem = p.stem().string();
+    std::filesystem::path dir = p.parent_path();
+    if (dir.empty()) dir = "models";
+
+    std::vector<std::string> candidates = {
+        (dir / (stem + ".onnx")).string()
+    };
+
+    if (stem.find("yolov8n") != std::string::npos) {
+        candidates.push_back((dir / "yolov8n.onnx").string());
+        candidates.push_back((dir / "yolov8n_f16.onnx").string());
+        candidates.push_back((dir / "yolov8n_f32.onnx").string());
+        candidates.push_back((dir / "yolov8n_int8.onnx").string());
+    } else if (stem.find("yolov8s") != std::string::npos) {
+        candidates.push_back((dir / "yolov8s.onnx").string());
+    }
+
+    for (const auto& cand : candidates) {
+        if (std::filesystem::exists(cand)) {
+            return cand;
+        }
+    }
+
+    if (std::filesystem::exists(model_path)) {
+        return model_path;
+    }
+    return "";
+}
+
 Detector::Detector(const DetectorConfig& config)
     : config_(config), labels_(get_coco_labels()) {
 
-    if (!std::filesystem::exists(config_.model_path)) {
-        throw std::runtime_error("Detector Error: ONNX model file not found at " + config_.model_path);
+    std::string engine_candidate = resolve_engine_candidate(config_.model_path);
+    std::string onnx_candidate = resolve_onnx_candidate(config_.model_path, config_.onnx_path);
+
+    bool allow_engine = (config_.use_cuda && (config_.backend == "AUTO" || config_.backend == "ENGINE"));
+    bool allow_onnx_gpu = (config_.use_cuda && (config_.backend == "AUTO" || config_.backend == "CUDA" || config_.backend == "ENGINE"));
+    bool allow_onnx_cpu = (config_.backend == "AUTO" || config_.backend == "CPU" || config_.backend == "CUDA" || config_.backend == "ENGINE" || !config_.use_cuda);
+
+    std::cout << "[INFO] Initializing Detector pipeline (fallback: .engine -> ONNX GPU -> ONNX CPU)\n";
+    std::cout << "[INFO] Configured Model: " << config_.model_path << " (Backend preference: " << config_.backend << ")\n";
+
+    // Step 1: Attempt Native TensorRT .engine
+    if (allow_engine && !engine_candidate.empty()) {
+        try {
+            if (init_tensorrt(engine_candidate)) {
+                std::cout << "[INFO] Inference Backend: TensorRT Native C++ (NVIDIA Tensor Cores)\n";
+                std::cout << "[INFO] Loaded Plan:        " << active_model_path_ << "\n";
+                return;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "[WARN] TensorRT engine failed (" << e.what()
+                      << "). Falling back to ONNX on GPU (CUDA EP)...\n";
+            cleanup_cuda();
+        }
+    } else if (allow_engine) {
+        std::cout << "[INFO] No compatible .engine plan found. Falling back to ONNX on GPU...\n";
     }
 
-    net_ = cv::dnn::readNetFromONNX(config_.model_path);
-
-    if (config_.use_cuda) {
+    // Step 2: Attempt ONNX on GPU via ONNX Runtime CUDA Execution Provider
+    if (allow_onnx_gpu && !onnx_candidate.empty()) {
         try {
-            // Configure ONNX Runtime with NVIDIA CUDA Execution Provider
-            OrtCUDAProviderOptions cuda_options{};
-            cuda_options.device_id = 0;
-            session_options_.AppendExecutionProvider_CUDA(cuda_options);
-            session_options_.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
-
-            ort_session_ = std::make_unique<Ort::Session>(env_, config_.model_path.c_str(), session_options_);
-            std::cout << "[INFO] Detector initialized with NVIDIA CUDA ONNX Runtime backend." << std::endl;
+            if (init_onnx_cuda(onnx_candidate)) {
+                const auto file_size_mb = std::filesystem::file_size(active_model_path_) / (1024.0 * 1024.0);
+                std::cout << "[INFO] Inference Backend: ONNX Runtime CUDA Execution Provider ("
+                          << (is_fp16_model_ ? "FP16 Half-Precision" : "FP32 Single-Precision") << ")\n";
+                std::cout << "[INFO] Loaded Model:      " << active_model_path_
+                          << " (" << std::fixed << std::setprecision(1) << file_size_mb << " MB)\n";
+                return;
+            }
         } catch (const std::exception& e) {
-            std::cerr << "[WARN] Failed to initialize CUDA provider (" << e.what() << "). Falling back to CPU.\n";
-            config_.use_cuda = false;
+            std::cerr << "[WARN] ONNX Runtime CUDA EP failed (" << e.what()
+                      << "). Falling back to ONNX on CPU...\n";
         }
+    } else if (allow_onnx_gpu) {
+        std::cout << "[INFO] No compatible ONNX model found for GPU. Falling back to CPU...\n";
+    }
 
-    } else {
-        net_ = cv::dnn::readNetFromONNX(config_.model_path);
+    // Step 3: Attempt ONNX on CPU (OpenCV DNN / ONNX Runtime CPU)
+    if (allow_onnx_cpu && !onnx_candidate.empty()) {
+        try {
+            if (init_onnx_cpu(onnx_candidate)) {
+                std::cout << "[INFO] Inference Backend: CPU Fallback ("
+                          << (ort_session_ ? "ONNX Runtime CPU" : "OpenCV DNN CPU") << ")\n";
+                std::cout << "[INFO] Loaded Model:      " << active_model_path_ << "\n";
+                return;
+            }
+        } catch (const std::exception& e) {
+            std::cerr << "[ERROR] ONNX CPU initialization failed: " << e.what() << "\n";
+        }
+    }
+
+    throw std::runtime_error("Detector Error: All execution backends (.engine -> ONNX GPU -> ONNX CPU) failed to initialize for model path: " + config_.model_path);
+}
+
+Detector::~Detector() {
+    cleanup_cuda();
+}
+
+void Detector::cleanup_cuda() {
+    if (d_input_) {
+        cudaFree(d_input_);
+        d_input_ = nullptr;
+    }
+    if (d_output_) {
+        cudaFree(d_output_);
+        d_output_ = nullptr;
+    }
+    if (cuda_stream_) {
+        cudaStreamDestroy(cuda_stream_);
+        cuda_stream_ = nullptr;
+    }
+    trt_context_.reset();
+    trt_engine_.reset();
+    trt_runtime_.reset();
+}
+
+bool Detector::init_tensorrt(const std::string& engine_path) {
+    if (!std::filesystem::exists(engine_path)) {
+        return false;
+    }
+
+    std::ifstream file(engine_path, std::ios::binary | std::ios::ate);
+    if (!file.is_open()) return false;
+
+    std::streamsize engine_size = file.tellg();
+    file.seekg(0, std::ios::beg);
+    std::vector<char> engine_data(engine_size);
+    if (!file.read(engine_data.data(), engine_size)) {
+        return false;
+    }
+
+    trt_runtime_.reset(nvinfer1::createInferRuntime(gTRTLogger));
+    if (!trt_runtime_) return false;
+
+    trt_engine_.reset(trt_runtime_->deserializeCudaEngine(engine_data.data(), engine_size));
+    if (!trt_engine_) return false;
+
+    trt_context_.reset(trt_engine_->createExecutionContext());
+    if (!trt_context_) return false;
+
+    // Detect IO tensor names dynamically
+    for (int i = 0; i < trt_engine_->getNbIOTensors(); ++i) {
+        const char* name = trt_engine_->getIOTensorName(i);
+        auto mode = trt_engine_->getTensorIOMode(name);
+        if (mode == nvinfer1::TensorIOMode::kINPUT) {
+            trt_input_name_ = name;
+        } else if (mode == nvinfer1::TensorIOMode::kOUTPUT) {
+            trt_output_name_ = name;
+        }
+    }
+
+    trt_input_elements_ = 1 * 3 * config_.input_height * config_.input_width;
+    trt_output_elements_ = 1 * 84 * 8400; // YOLOv8 [1, 84, 8400]
+
+    cudaError_t err_in = cudaMalloc(&d_input_, trt_input_elements_ * sizeof(float));
+    cudaError_t err_out = cudaMalloc(&d_output_, trt_output_elements_ * sizeof(float));
+    cudaError_t err_str = cudaStreamCreate(&cuda_stream_);
+
+    if (err_in != cudaSuccess || err_out != cudaSuccess || err_str != cudaSuccess) {
+        cleanup_cuda();
+        return false;
+    }
+
+    trt_context_->setInputTensorAddress(trt_input_name_.c_str(), d_input_);
+    trt_context_->setOutputTensorAddress(trt_output_name_.c_str(), d_output_);
+
+    trt_host_output_.resize(trt_output_elements_);
+    active_backend_ = BackendType::TENSORRT_ENGINE;
+    active_model_path_ = engine_path;
+    return true;
+}
+
+bool Detector::init_onnx_cuda(const std::string& onnx_path) {
+    if (!std::filesystem::exists(onnx_path)) return false;
+
+    OrtCUDAProviderOptions cuda_options{};
+    cuda_options.device_id = 0;
+    session_options_ = Ort::SessionOptions();
+    session_options_.AppendExecutionProvider_CUDA(cuda_options);
+    session_options_.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+
+    ort_session_ = std::make_unique<Ort::Session>(env_, onnx_path.c_str(), session_options_);
+
+    auto type_info = ort_session_->GetInputTypeInfo(0);
+    auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
+    is_fp16_model_ = (tensor_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+
+    active_backend_ = BackendType::ONNX_CUDA;
+    active_model_path_ = onnx_path;
+    return true;
+}
+
+bool Detector::init_onnx_cpu(const std::string& onnx_path) {
+    if (!std::filesystem::exists(onnx_path)) return false;
+
+    // Try OpenCV DNN first (fast and lightweight on CPU)
+    try {
+        net_ = cv::dnn::readNetFromONNX(onnx_path);
         net_.setPreferableBackend(cv::dnn::DNN_BACKEND_OPENCV);
         net_.setPreferableTarget(cv::dnn::DNN_TARGET_CPU);
-        std::cout << "[INFO] Detector initialized with OpenCV CPU backend." << std::endl;
+        active_backend_ = BackendType::ONNX_CPU;
+        active_model_path_ = onnx_path;
+        return true;
+    } catch (...) {
+        // OpenCV DNN can fail on FP16 weights. Fall back to ONNX Runtime CPU.
     }
+
+    try {
+        session_options_ = Ort::SessionOptions();
+        session_options_.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
+        ort_session_ = std::make_unique<Ort::Session>(env_, onnx_path.c_str(), session_options_);
+
+        auto type_info = ort_session_->GetInputTypeInfo(0);
+        auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
+        is_fp16_model_ = (tensor_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
+
+        active_backend_ = BackendType::ONNX_CPU;
+        active_model_path_ = onnx_path;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
+std::string Detector::get_backend_name() const {
+    switch (active_backend_) {
+        case BackendType::TENSORRT_ENGINE:
+            return "TensorRT (.engine)";
+        case BackendType::ONNX_CUDA:
+            return "ONNX Runtime (CUDA)";
+        case BackendType::ONNX_CPU:
+            return ort_session_ ? "ONNX Runtime (CPU)" : "OpenCV DNN (CPU)";
+    }
+    return "Unknown";
 }
 
 std::vector<Detection> Detector::detect(const cv::Mat& frame) {
     if (frame.empty()) return {};
 
-    // 1. Preprocess image to NCHW 1x3x640x640 float blob scaled [0, 1]
     cv::Mat blob;
     cv::dnn::blobFromImage(frame, blob, 1.0 / 255.0,
                            cv::Size(config_.input_width, config_.input_height),
@@ -63,18 +331,52 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
 
     cv::Mat detections;
 
-    if (config_.use_cuda && ort_session_) {
-        // Run on GPU via ONNX Runtime
+    if (active_backend_ == BackendType::TENSORRT_ENGINE && trt_context_) {
+        // 1. Native TensorRT C++ Forward Pass
+        cudaMemcpyAsync(d_input_, blob.ptr<float>(), trt_input_elements_ * sizeof(float),
+                        cudaMemcpyHostToDevice, cuda_stream_);
+
+        trt_context_->enqueueV3(cuda_stream_);
+
+        cudaMemcpyAsync(trt_host_output_.data(), d_output_, trt_output_elements_ * sizeof(float),
+                        cudaMemcpyDeviceToHost, cuda_stream_);
+        cudaStreamSynchronize(cuda_stream_);
+
+        // YOLOv8 output is [1, 84, 8400] -> transpose to [8400, 84]
+        cv::Mat raw_mat(84, 8400, CV_32F, trt_host_output_.data());
+        detections = raw_mat.t();
+
+    } else if (ort_session_) {
+        // 2. ONNX Runtime Forward Pass (CUDA EP or CPU)
         std::array<int64_t, 4> input_shape = {1, 3, config_.input_height, config_.input_width};
         auto memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-        Ort::Value input_tensor = Ort::Value::CreateTensor<float>(
-            memory_info,
-            blob.ptr<float>(),
-            1 * 3 * config_.input_height * config_.input_width,
-            input_shape.data(),
-            input_shape.size()
-        );
+        Ort::Value input_tensor{nullptr};
+        std::vector<Ort::Float16_t> fp16_input;
+        const size_t total_elements = 1 * 3 * config_.input_height * config_.input_width;
+
+        if (is_fp16_model_) {
+            const float* src = blob.ptr<float>();
+            fp16_input.resize(total_elements);
+            for (size_t i = 0; i < total_elements; ++i) {
+                fp16_input[i] = Ort::Float16_t(src[i]);
+            }
+            input_tensor = Ort::Value::CreateTensor<Ort::Float16_t>(
+                memory_info,
+                fp16_input.data(),
+                total_elements,
+                input_shape.data(),
+                input_shape.size()
+            );
+        } else {
+            input_tensor = Ort::Value::CreateTensor<float>(
+                memory_info,
+                blob.ptr<float>(),
+                total_elements,
+                input_shape.data(),
+                input_shape.size()
+            );
+        }
 
         const char* input_names[] = {"images"};
         const char* output_names[] = {"output0"};
@@ -85,12 +387,27 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
             output_names, 1
         );
 
-        float* raw_output = output_tensors[0].GetTensorMutableData<float>();
-        // YOLOv8 output is [1, 84, 8400]
+        auto out_type_info = output_tensors[0].GetTensorTypeAndShapeInfo();
+        std::vector<float> fp32_output;
+        float* raw_output = nullptr;
+
+        if (out_type_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16) {
+            size_t out_elements = out_type_info.GetElementCount();
+            fp32_output.resize(out_elements);
+            const auto* half_out = output_tensors[0].GetTensorData<Ort::Float16_t>();
+            for (size_t i = 0; i < out_elements; ++i) {
+                fp32_output[i] = static_cast<float>(half_out[i]);
+            }
+            raw_output = fp32_output.data();
+        } else {
+            raw_output = output_tensors[0].GetTensorMutableData<float>();
+        }
+
         cv::Mat raw_mat(84, 8400, CV_32F, raw_output);
-        detections = raw_mat.t(); // Transpose to [8400, 84]
+        detections = raw_mat.t();
+
     } else {
-        // CPU fallback
+        // 3. OpenCV DNN CPU Forward Pass
         net_.setInput(blob);
         std::vector<cv::Mat> outputs;
         net_.forward(outputs, net_.getUnconnectedOutLayersNames());
@@ -99,21 +416,25 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
         detections = raw_mat.t();
     }
 
+    return postprocess(detections, frame.size());
+}
+
+std::vector<Detection> Detector::postprocess(const cv::Mat& detections, const cv::Size& orig_size) {
     const int rows = detections.rows;       // 8400
     const int dimensions = detections.cols; // 84
 
-    const float x_factor = static_cast<float>(frame.cols) / static_cast<float>(config_.input_width);
-    const float y_factor = static_cast<float>(frame.rows) / static_cast<float>(config_.input_height);
+    const float x_factor = static_cast<float>(orig_size.width) / static_cast<float>(config_.input_width);
+    const float y_factor = static_cast<float>(orig_size.height) / static_cast<float>(config_.input_height);
 
     std::vector<int> class_ids;
     std::vector<float> confidences;
     std::vector<cv::Rect> boxes;
 
     for (int i = 0; i < rows; ++i) {
-        float* row_ptr = detections.ptr<float>(i);
-        float* scores = row_ptr + 4;
+        const float* row_ptr = detections.ptr<float>(i);
+        const float* scores = row_ptr + 4;
 
-        cv::Mat scores_mat(1, dimensions - 4, CV_32F, scores);
+        cv::Mat scores_mat(1, dimensions - 4, CV_32F, const_cast<float*>(scores));
         cv::Point class_id_point;
         double max_class_score = 0.0;
         cv::minMaxLoc(scores_mat, nullptr, &max_class_score, nullptr, &class_id_point);
@@ -131,8 +452,8 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
 
             left   = std::max(0, left);
             top    = std::max(0, top);
-            width  = std::min(width, frame.cols - left);
-            height = std::min(height, frame.rows - top);
+            width  = std::min(width, orig_size.width - left);
+            height = std::min(height, orig_size.height - top);
 
             if (width > 0 && height > 0) {
                 confidences.push_back(static_cast<float>(max_class_score));

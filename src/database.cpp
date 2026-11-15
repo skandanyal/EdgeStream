@@ -1,12 +1,48 @@
 #include "../include/database.hpp"
 #include <syncstream>
 #include <chrono>
+#include <iostream>
+#include <iomanip>
+#include <string>
 
-int telemetry_callback (void *data, int argc, char **argv, char **column_name) {
-    for (int i=0; i<argc; i++) {
-        std::cout << column_name[i] << ": " << (argv[i] ? argv[i] : "NULL") << "\n";
+int telemetry_callback(void *data, int argc, char **argv, char **column_name) {
+    long long min_ts = 0, max_ts = 0;
+    int max_q = 0, dropped = 0;
+    double avg_q = 0.0, max_fps = 0.0, avg_fps = 0.0;
+    bool is_aggregate_summary = false;
+
+    for (int i = 0; i < argc; ++i) {
+        if (!column_name[i] || !argv[i]) continue;
+        std::string col = column_name[i];
+        std::string val = argv[i];
+
+        try {
+            if (col == "min_time_stamp_ms") { min_ts = std::stoll(val); is_aggregate_summary = true; }
+            else if (col == "max_time_stamp_ms") { max_ts = std::stoll(val); is_aggregate_summary = true; }
+            else if (col == "max_queue_size") { max_q = std::stoi(val); is_aggregate_summary = true; }
+            else if (col == "avg_queue_size") { avg_q = std::stod(val); is_aggregate_summary = true; }
+            else if (col == "max_fps") { max_fps = std::stod(val); is_aggregate_summary = true; }
+            else if (col == "avg_fps") { avg_fps = std::stod(val); is_aggregate_summary = true; }
+            else if (col == "total_dropped_frames") { dropped = std::stoi(val); is_aggregate_summary = true; }
+            else {
+                std::cout << "  " << col << ": " << val << "\n";
+            }
+        } catch (...) {
+            std::cout << "  " << col << ": " << val << "\n";
+        }
     }
-    std::osyncstream(std::cout) << "/*------------------*/\n";
+
+    if (is_aggregate_summary) {
+        double elapsed_sec = (max_ts >= min_ts && min_ts > 0) ? (max_ts - min_ts) / 1000.0 : 0.0;
+        std::cout << std::fixed << std::setprecision(2);
+        std::cout << "  Elapsed Time:        " << elapsed_sec << " s\n";
+        std::cout << "  Average Throughput:  " << avg_fps << " FPS\n";
+        std::cout << "  Peak Throughput:     " << max_fps << " FPS\n";
+        std::cout << "  Average Queue Depth: " << avg_q << " frames\n";
+        std::cout << "  Max Queue Depth:     " << max_q << " frames\n";
+        std::cout << "  Total Dropped:       " << dropped << " frames\n";
+    }
+
     return 0;
 }
 

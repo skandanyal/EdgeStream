@@ -15,7 +15,8 @@ struct TrackedObject {
 
 struct TrackerConfig {
     float iou_threshold{0.30f}; // Minimum IoU overlap to match a detection to an existing track
-    int max_lost_frames{15};     // Frames to keep a track alive if temporarily occluded / missed
+    int max_lost_frames{15};    // Frames to keep a track alive if temporarily occluded / missed
+    int max_coast_frames{3};    // Max frames to keep track visible when detection momentarily drops
 };
 
 class Tracker {

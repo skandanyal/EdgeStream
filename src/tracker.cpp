@@ -78,10 +78,10 @@ std::vector<TrackedObject> Tracker::update(const std::vector<Detection>& detecti
         }
     }
 
-    // Return current active tracks that are currently visible
+    // Return current active tracks that are visible or briefly coasting
     std::vector<TrackedObject> visible_tracks;
     for (const auto& track : active_tracks_) {
-        if (track.lost_frames == 0) {
+        if (track.lost_frames <= config_.max_coast_frames) {
             visible_tracks.push_back(track);
         }
     }
