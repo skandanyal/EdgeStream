@@ -1,6 +1,18 @@
 # EdgeStream
 
-**EdgeStream** is an asynchronous, high-throughput edge video analytics engine implemented in modern **C++20**. Engineered for memory-constrained edge hardware, it decouples camera-rate I/O ingestion from GPU tensor inference, spatial-temporal multi-object tracking, and polygon zone compliance monitoring.
+[![C++20](https://img.shields.io/badge/C%2B%2B-20-00599C?style=for-the-badge&logo=c%2B%2B&logoColor=white)](https://en.cppreference.com/w/cpp/20)
+[![NVIDIA TensorRT](https://img.shields.io/badge/NVIDIA%20TensorRT-11.0-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://developer.nvidia.com/tensorrt)
+[![NVIDIA CUDA](https://img.shields.io/badge/NVIDIA%20CUDA-13.3-76B900?style=for-the-badge&logo=nvidia&logoColor=white)](https://developer.nvidia.com/cuda-toolkit)
+[![ONNX Runtime](https://img.shields.io/badge/ONNX%20Runtime-1.31-005CED?style=for-the-badge&logo=onnx&logoColor=white)](https://onnxruntime.ai/)
+[![OpenCV](https://img.shields.io/badge/OpenCV-4.x-5C3EE8?style=for-the-badge&logo=opencv&logoColor=white)](https://opencv.org/)
+[![SQLite3](https://img.shields.io/badge/SQLite-3-003B57?style=for-the-badge&logo=sqlite&logoColor=white)](https://sqlite.org/)
+[![CMake](https://img.shields.io/badge/CMake-3.20+-064F8C?style=for-the-badge&logo=cmake&logoColor=white)](https://cmake.org/)
+[![GoogleTest](https://img.shields.io/badge/GoogleTest-16%20Passed-success?style=for-the-badge&logo=google&logoColor=white)](https://github.com/google/googletest)
+[![Linux](https://img.shields.io/badge/Linux-Ubuntu-FCC624?style=for-the-badge&logo=linux&logoColor=black)](https://ubuntu.com/)
+
+**EdgeStream** is an asynchronous, high-throughput edge video analytics engine implemented in modern **C++20**. Engineered for memory-constrained edge hardware, it decouples camera-rate I/O ingestion from accelerated tensor inference, spatial-temporal multi-object tracking, and polygon zone compliance monitoring.
+
+Inference is accelerated via a 3-tier fallback execution engine: **Native TensorRT 11 C++ Plans (`.engine`)** $\rightarrow$ **ONNX Runtime on NVIDIA GPU (CUDA EP)** $\rightarrow$ **ONNX on CPU (OpenCV DNN / ORT CPU)**.
 
 All pipeline telemetry—throughput, queue occupancy, frame drops, and thread exit latencies—is logged dynamically at microsecond precision to an embedded SQLite3 database.
 
@@ -15,14 +27,21 @@ flowchart TD
         B --> C["Producer Thread"]
     end
 
-    C -->|"Zero-Copy Move\nDrop-Oldest on Full"| D[("Bounded RingBuffer<cv::Mat>\nPre-allocated Memory")]
+    C -->|"Atomic Overwrite\nDrop-Oldest on Full"| D[("Bounded RingBuffer<cv::Mat>\nPre-allocated Memory")]
 
     subgraph Analytics ["Analytics Subsystem (Consumer / GPU Worker)"]
-        D --> E["YOLOv8 ONNX Runtime + CuDNN 9"]
-        E --> F["Vectorized Tensor Post-Processing"]
-        F --> G["Greedy IoU Multi-Object Tracker"]
-        G --> H["Polygon Zone Compliance Engine"]
-        H --> I["HighGUI Scaled Display (1280x720)"]
+        D --> E{"3-Tier Fallback Inference Engine"}
+        E -->|"Stage 1: Primary"| E1["NVIDIA TensorRT 11 C++\nNative .engine (Tensor Cores)"]
+        E -->|"Stage 2: GPU Fallback"| E2["ONNX Runtime C++\nCUDA Execution Provider"]
+        E -->|"Stage 3: CPU Fallback"| E3["OpenCV DNN / ORT CPU\nSoftware Fallback"]
+        
+        E1 --> F["Vectorized Tensor Post-Processing"]
+        E2 --> F
+        E3 --> F
+
+        F --> G["Greedy IoU Multi-Object Tracker\n(3-Frame Occlusion Coasting)"]
+        G --> H["Polygon Zone Compliance Engine\n(Dual-Anchor Footpoint + Centroid)"]
+        H --> I["Display / Telemetry Output\n(HUD Rendering or Headless Log)"]
     end
 
     Analytics -->|"Microsecond Telemetry"| J[("Embedded SQLite3 Database")]
@@ -51,40 +70,20 @@ flowchart LR
 
 ---
 
-### 2. High-Performance Tensor Parsing & Data Association
+### 2. Multi-Backend Inference Pipeline with Graceful Fallback
 
-YOLOv8 outputs a continuous 3D tensor of shape `[1, 84, 8400]`, where 84 represents 4 bounding box coordinates and 80 COCO class probabilities across 8,400 candidate anchor boxes.
+EdgeStream implements a robust 3-stage fallback sequence to guarantee continuous execution across heterogeneous hardware:
 
-```mermaid
-flowchart TD
-    A["Raw Output Tensor [1, 84, 8400]"] -->|"SIMD Cache Transpose"| B["Contiguous Matrix [8400, 84]"]
-    B --> C["Confidence Pre-Filter (score > threshold)"]
-    C --> D["Coordinate Recovery (Center-Width to Left-Top)"]
-    D --> E["Boundary Clamping (std::max / std::min)"]
-    E --> F["Non-Maximum Suppression (IoU overlap filter)"]
-    F --> G["Greedy IoU Tracker Association"]
-```
-
-- **Tracker State Machine:** Bypasses computationally expensive deep appearance re-identification models (e.g., DeepSORT) in favor of a sub-millisecond geometric IoU cost matrix ($\mathcal{O}(T \times D)$). Tracks maintain sticky identities across short-term occlusions and prune dead tracks after a configurable tolerance window.
+1. **Stage 1 (TensorRT Native `.engine`)**: Reads serialized plans compiled for the specific GPU architecture, binds GPU device addresses via `context->setInputTensorAddress()` / `setOutputTensorAddress()`, executes asynchronously via `context->enqueueV3(stream)`, and streams tensors via `cudaMemcpyAsync`.
+2. **Stage 2 (ONNX Runtime CUDA EP)**: If the `.engine` plan is absent or incompatible, EdgeStream automatically falls back to ONNX Runtime with the NVIDIA CUDA Execution Provider, supporting both FP32 and half-precision FP16 tensors dynamically.
+3. **Stage 3 (ONNX on CPU)**: If CUDA is unavailable, inference routes seamlessly through CPU execution (OpenCV DNN or ONNX Runtime CPU) without crashing.
 
 ---
 
-### 3. Spatial-Temporal Zone Compliance
+### 3. Spatial-Temporal Zone Compliance & Track Coasting
 
-Evaluates whether tracked targets loiter inside restricted convex or concave geofences:
-
-```mermaid
-flowchart TD
-    A["Tracked Target"] --> B["Compute Bottom-Center Footpoint"]
-    B --> C{"cv::pointPolygonTest(polygon, footpoint) >= 0"}
-    C -- Inside --> D{"First time in zone?"}
-    D -- Yes --> E["Record Steady Clock Entry Timestamp"]
-    D -- No --> F["Compute Dwell Time = now - entry_timestamp"]
-    F --> G{"Dwell Time >= Threshold?"}
-    G -- Yes --> H["Trigger Visual Violation Alert (Box & Polygon Turn RED)"]
-    G -- No --> I["Safe Monitoring (Green)"]
-    C -- Outside --> J["Erase Track from Active Dwell Map"]
-```
+- **Dual-Anchor Tracking:** Targets are tracked using greedy IoU data association augmented with a **3-frame coasting window** (`max_coast_frames: 3`) to preserve track continuity through momentary occlusions.
+- **Dwell Time Grace Window:** Loitering evaluation employs dual-anchor tests (footpoint + bounding box centroid) with a **0.75-second temporal grace window** (`grace_period_seconds: 0.75`). Transient frame drops or detection flickers do not reset active loitering accumulation.
 
 ---
 
@@ -94,9 +93,9 @@ All empirical benchmarks were recorded on the following physical edge workstatio
 
 - **Processor (CPU):** AMD Ryzen 5 6600H (6 Cores / 12 Threads @ 3.3 GHz base, 4.5 GHz boost)
 - **System Memory:** 8 GB DDR5 RAM
-- **Graphics (GPU):** NVIDIA GeForce RTX 3050 Laptop GPU (4 GB GDDR6 VRAM, Ampere Architecture)
+- **Graphics (GPU):** NVIDIA GeForce RTX 3050 Laptop GPU (4 GB GDDR6 VRAM, Ampere Architecture, Compute Capability `sm_86`)
 - **Operating System:** Linux (Ubuntu LTS, Kernel 7.0.0-42-generic)
-- **Acceleration Stack:** CUDA 13.3 + CuDNN 9.0 + Microsoft ONNX Runtime C++ API
+- **Acceleration Stack:** CUDA 13.3 + TensorRT 11.0 + CuDNN 9.0 + ONNX Runtime 1.31
 - **Operating Conditions:** AC Power connected (charging), OS set to **Performance Mode**.
 - **Video Workloads:** Full HD (1920×1080) @ 30.0 FPS. RingBuffer capacity bounded to **50 frames**.
 
@@ -104,62 +103,60 @@ All empirical benchmarks were recorded on the following physical edge workstatio
 
 ## Empirical Benchmarks & Telemetry
 
-The following metrics were captured directly by the embedded SQLite telemetry recorder across controlled runs on Full HD (1080p @ 30 FPS) video streams:
+Empirical metrics captured directly by the embedded SQLite telemetry recorder across controlled runs on Full HD (1080p @ 30 FPS) streams:
 
 ### 1. Dense Multi-Target Workload (`traffic2_30fps.mp4` — Full HD 1080p @ 30 FPS)
 
-| Backend & Model   | Throughput (Avg) | Throughput (Peak) | Avg Queue Depth       | Dropped Frames  | Total Elapsed Time | Pipeline Profile                                                                                                                                        |
-| :---------------- | :--------------- | :---------------- | :-------------------- | :-------------- | :----------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| **CPU (YOLOv8n)** | **12.18 FPS**    | 30.00 FPS         | **46.80 / 50 frames** | **700 dropped** | 51.44 s            | **Severe CPU Ingestion Bottleneck:** Ingestion outpaces inference; buffer saturates at 94% capacity, dropping 700 frames to shed latency.               |
-| **GPU (YOLOv8n)** | **30.08 FPS**    | **41.77 FPS**     | **3.69 / 50 frames**  | **34 dropped**  | 43.42 s            | **Locked 30 FPS Real-Time:** Inference easily outpaces frame arrival; queue drained to ~3.7 frames with minimal frame drops.                            |
-| **CPU (YOLOv8s)** | **6.20 FPS**     | 30.00 FPS         | **45.58 / 50 frames** | **987 dropped** | 55.15 s            | **Extreme CPU Compute Bottleneck:** 11.2M parameter model chokes CPU; buffer continuously sheds 987 stale frames to prevent memory explosion.           |
-| **GPU (YOLOv8s)** | **29.48 FPS**    | **33.77 FPS**     | **14.58 / 50 frames** | **16 dropped**  | 44.46 s            | **Production Balance:** Delivers real-time ~30 FPS on dense multi-target traffic; buffer smoothly absorbs deeper compute waves at 14.6 avg queue depth. |
+| Architecture / Setup            | Backend        | Precision | Throughput (Avg) | Throughput (Peak) | Avg Queue Depth | Dropped Frames | Elapsed Time | Execution Profile                                                                                                    |
+|:--------------------------------|:---------------|:----------|:----------------:|:-----------------:|:---------------:|:--------------:|:------------:|:---------------------------------------------------------------------------------------------------------------------|
+| **YOLOv8n (.engine, uncapped)** | **TensorRT**   | **FP16**  |  **34.85 FPS**   |   **50.23 FPS**   |   38.72 / 50    |     1,212      |  **3.62 s**  | **Full Saturation:** Producer decoded at ~180 FPS; GPU consumed at up to 50.2 FPS. Ingestion completed in 3.6s.      |
+| **YOLOv8s (.engine, uncapped)** | **TensorRT**   | **FP16**  |  **27.92 FPS**   |   **38.10 FPS**   |   40.01 / 50    |     1,187      |  **4.31 s**  | **High-Capacity Engine:** 11.2M parameter model running at up to 38.1 FPS on Tensor Cores with zero host stalls.     |
+| **YOLOv8n (paced)**             | **GPU (CUDA)** | **FP16**  |  **30.23 FPS**   |   **44.38 FPS**   |  **3.13 / 50**  |     **12**     |   44.16 s    | **Optimal Real-Time Stream:** Paced at 30 FPS; Tensor Cores drain queue down to 3.1 frames; 12 dropped frames total. |
+| **YOLOv8n (paced)**             | **GPU (CUDA)** | **FP32**  |  **30.08 FPS**   |   **41.77 FPS**   |  **3.69 / 50**  |       34       |   43.42 s    | **Locked Real-Time:** Inference easily outpaces arrival; queue drained to ~3.7 frames.                               |
+| **YOLOv8s (paced)**             | **GPU (CUDA)** | **FP32**  |  **29.48 FPS**   |   **33.77 FPS**   | **14.58 / 50**  |       16       |   44.46 s    | **Production Balance:** Real-time 29.5 FPS on dense traffic with 3.5× deeper model representation.                   |
+| **YOLOv8n**                     | **CPU**        | **FP32**  |  **12.18 FPS**   |     30.00 FPS     | **46.80 / 50**  |      700       |   51.44 s    | **CPU Ingestion Lag:** Compute cannot match camera clock; buffer sheds 700 stale frames to stay current.             |
+| **YOLOv8n**                     | **CPU**        | **INT8**  |  **10.08 FPS**   |     30.00 FPS     | **47.18 / 50**  |      801       |   52.19 s    | **Quantized Memory Footprint:** 3.5 MB binary; software CPU dequantization yields ~10.1 FPS.                         |
+| **YOLOv8s**                     | **CPU**        | **FP32**  |   **6.20 FPS**   |     30.00 FPS     | **45.58 / 50**  |      987       |   55.15 s    | **Severe CPU Bottleneck:** CPU inference takes ~160 ms/frame; ring buffer continuously drops frames to avoid OOM.    |
 
 ---
 
 ### 2. Sparse Multi-Target Workload (`2cats_30fps.mp4` — Full HD 1080p @ 30 FPS)
 
-| Backend & Model   | Throughput (Avg) | Throughput (Peak) | Avg Queue Depth       | Dropped Frames  | Total Elapsed Time | Pipeline Profile                                                                                                    |
-| :---------------- | :--------------- | :---------------- | :-------------------- | :-------------- | :----------------- | :------------------------------------------------------------------------------------------------------------------ |
-| **CPU (YOLOv8n)** | **12.24 FPS**    | 30.00 FPS         | **45.53 / 50 frames** | **482 dropped** | 38.00 s            | **CPU Ingestion Lag:** Lightweight model on CPU remains capped at ~12.2 FPS; buffer saturates at 91% capacity.      |
-| **GPU (YOLOv8n)** | **30.55 FPS**    | **44.16 FPS**     | **4.27 / 50 frames**  | **15 dropped**  | 30.92 s            | **Ultra-Low Latency:** Queue drained down to ~4 frames; frame drops reduced by **97%** compared to CPU.             |
-| **CPU (YOLOv8s)** | **6.09 FPS**     | 30.00 FPS         | **44.05 / 50 frames** | **695 dropped** | 41.86 s            | **Severe CPU Compute Bottleneck:** Small model inference takes ~164 ms per frame, dropping 695 frames to avoid OOM. |
-| **GPU (YOLOv8s)** | **30.11 FPS**    | **36.07 FPS**     | **9.67 / 50 frames**  | **15 dropped**  | 31.04 s            | **Real-Time Edge Standard:** Rock-solid 30.11 FPS delivery; 15 dropped frames total with clean queue drainage.      |
+| Architecture / Setup            | Backend        | Precision | Throughput (Avg) | Throughput (Peak) | Avg Queue Depth | Dropped Frames | Elapsed Time | Execution Profile                                                                                   |
+|:--------------------------------|:---------------|:----------|:----------------:|:-----------------:|:---------------:|:--------------:|:------------:|:----------------------------------------------------------------------------------------------------|
+| **YOLOv8n (.engine, uncapped)** | **TensorRT**   | **FP16**  |  **38.36 FPS**   | **54.85 FPS** 🚀  |   40.03 / 50    |      818       |  **4.58 s**  | **Peak Throughput Record:** Sustained 38.4 FPS, peaking at **54.85 FPS** on TensorRT 11 C++ engine. |
+| **YOLOv8s (.engine, uncapped)** | **TensorRT**   | **FP16**  |  **30.83 FPS**   |   **39.24 FPS**   |   36.86 / 50    |      849       |  **3.24 s**  | **High-Fidelity Uncapped:** Full 1080p stream processed in 3.24 seconds with persistent tracking.   |
+| **YOLOv8n (paced)**             | **GPU (CUDA)** | **FP16**  |  **30.77 FPS**   |   **47.72 FPS**   |  **3.83 / 50**  |       19       |   30.73 s    | **Low-Latency Edge:** Queue drained down to ~3.8 frames with 19 dropped frames over 900 frames.     |
+| **YOLOv8n (paced)**             | **GPU (CUDA)** | **FP32**  |  **30.55 FPS**   |   **44.16 FPS**   |  **4.27 / 50**  |     **15**     |   30.92 s    | **Stable Baseline:** Clean queue drainage down to ~4 frames.                                        |
+| **YOLOv8s (paced)**             | **GPU (CUDA)** | **FP32**  |  **30.11 FPS**   |   **36.07 FPS**   |  **9.67 / 50**  |     **15**     |   31.04 s    | **Real-Time Edge Standard:** Rock-solid 30.11 FPS delivery on higher-capacity model.                |
+| **YOLOv8n**                     | **CPU**        | **FP32**  |  **12.24 FPS**   |     30.00 FPS     | **45.53 / 50**  |      482       |   38.00 s    | **CPU Ingestion Lag:** Buffer saturates at 91% capacity; drops 482 frames.                          |
+| **YOLOv8n**                     | **CPU**        | **INT8**  |  **10.31 FPS**   |     30.00 FPS     | **45.42 / 50**  |      550       |   38.55 s    | **Quantized CPU Baseline:** Sustains ~10.3 FPS with 73% smaller disk footprint.                     |
+| **YOLOv8s**                     | **CPU**        | **FP32**  |   **6.09 FPS**   |     30.00 FPS     | **44.05 / 50**  |      695       |   41.86 s    | **Severe CPU Bottleneck:** Drops 695 frames to avoid host crash.                                    |
 
 ---
 
-### Key Empirical Findings:
+### Key Empirical Findings
 
-1. **Hardware Acceleration Factor ($2.5\times$ to $4.8\times$ Throughput Gain):**
-   - On **YOLOv8n**, switching from CPU to GPU jumped throughput from **12.2 FPS $\rightarrow$ 30.1–30.6 FPS** ($2.5\times$ speedup).
-   - On **YOLOv8s**, switching from CPU to GPU jumped throughput from **6.1–6.2 FPS $\rightarrow$ 29.5–30.1 FPS** ($4.8\times$ speedup), transforming an unviable 6 FPS slideshow into true real-time 30 FPS video analytics.
-
-2. **RingBuffer Drop-Oldest Policy Saves the Host from OOM:**
-   - On CPU, the camera clock (30 FPS) severely outpaced compute (6.2–12.2 FPS). Without our bounded lossy ring buffer, hundreds of megabytes of uncompressed 1080p frames would have accumulated in system RAM. The ring buffer capped occupancy at 45–47 frames and dropped **482 to 987 stale frames**, ensuring the system never crashed and always processed current real-time frames.
-
-3. **Queue Drainage Dynamics on GPU (Up to 98% Reduction in Frame Loss):**
-   - On GPU, average queue occupancy collapsed from **~46 frames down to 3.7–4.3 frames for Nano** and **9.7–14.6 frames for Small**, demonstrating that the consumer transitioned from a downstream bottleneck into an active drain. Total frame loss plummeted by **96% to 98%** (from 987 down to 16 in dense traffic).
-
-4. **Model Capacity & Detection Fidelity (Nano vs Small):**
-   - While **YOLOv8n** (3.2M parameters) executes with lower compute overhead, it noticeably struggles with object detection recall and localization stability, causing bounding boxes to flicker or drop on occluded, moving, or distant targets. In contrast, **YOLOv8s** (11.2M parameters — a $3.5\times$ capacity increase) performs significantly better at reliably identifying targets, holding tighter bounding boxes around objects for longer durations, and maintaining persistent track continuity across consecutive frames while still comfortably sustaining our target 30 FPS real-time throughput on GPU.
+1. **Hardware Acceleration Factor ($2.5\times$ to $5.0\times$ Gain):**
+   - On **YOLOv8n**, hardware acceleration jumped throughput from **12.2 FPS $\rightarrow$ 38.4–54.9 FPS** on native TensorRT plans.
+   - On **YOLOv8s**, throughput expanded from **6.1 FPS $\rightarrow$ 30.8–39.2 FPS**, converting an unusable 6 FPS slide show into smooth real-time analytics.
+2. **Paced vs. Uncapped Ingestion Dynamics:**
+   - Under **Real-Time Pacing (`realtime_pacing: true`)**, the producer streams at 33.3 ms/frame (matching physical camera ingestion). The GPU drains the buffer to an average of **3.1–3.8 frames**, proving that the consumer is never the bottleneck.
+   - Under **Uncapped Benchmarking (`realtime_pacing: false`)**, the CPU decoder floods the buffer at ~180 FPS. EdgeStream's drop-oldest mechanism protects the host from OOM while driving the TensorRT engine to its saturation limit (peaking at **54.85 FPS**).
 
 ---
 
 ## Proof of Concept & Visual Demonstrations
 
-### Dynamic Video Tracking & Zone Compliance Demos
+Both demonstrations below showcase execution captures of the pipeline running the higher-fidelity **YOLOv8s** (11.2M parameters) model accelerated on **NVIDIA GPU** at real-time 30 FPS:
 
-Both demonstrations below showcase 8-second execution captures of the pipeline running the higher-fidelity **YOLOv8s** (11.2M parameters) model accelerated on **NVIDIA GPU** (RTX 3050 Laptop GPU, ONNX Runtime with CUDA 13 + CuDNN 9 backend) at real-time 30 FPS.
-
-#### Scenario A: Sparse Target & Polygon Loitering Alert
-
-_Demonstrates persistent track ID retention and spatial-temporal dwell monitoring. A target entering the designated polygon triggers entry timestamp logging. Once the continuous loitering duration exceeds the **3.0-second minimum dwell threshold**, the tracking bounding box and geofence boundary dynamically escalate into a violation alert by turning **RED**._
+### Scenario A: Sparse Target & Polygon Loitering Alert
+_Demonstrates persistent track ID retention and spatial-temporal dwell monitoring. Once a target loiters inside the designated polygon for longer than the **3.0-second minimum dwell threshold**, the bounding box and geofence dynamically turn **RED**._
 
 ![Sparse Tracking Demo](assets/cats_recording.gif)
 
-#### Scenario B: Dense Multi-Vehicle Tracking & Ingestion Drain
-
-_Demonstrates continuous multi-object track ID persistence and greedy IoU data association across 20–36 concurrent vehicles in dense traffic. Under real-time GPU inference (~30 FPS), the consumer worker actively drains the 50-slot bounded ring buffer with zero stalls and minimal frame loss._
+### Scenario B: Dense Multi-Vehicle Tracking & Ingestion Drain
+_Demonstrates multi-object track persistence and greedy IoU data association across 20–36 concurrent vehicles in dense traffic. Under real-time GPU inference, the consumer worker drains the ring buffer with zero stalls and minimal frame loss._
 
 ![Dense Traffic Demo](assets/traffic_recording.gif)
 
@@ -167,41 +164,77 @@ _Demonstrates continuous multi-object track ID persistence and greedy IoU data a
 
 ## System Configuration (`config.yaml`)
 
-EdgeStream decouples operational tuning from compilation. All pipeline hyperparameters are dynamically loaded at runtime:
+EdgeStream decouples operational tuning from compilation. All runtime parameters are controlled via `config.yaml` without requiring a rebuild:
 
-- **Hardware & Backend Selection (`model`):** Selects between `CUDA` (ONNX Runtime via Tensor Cores) and `CPU` (OpenCV fallback), and specifies the model weight path (`yolov8n.onnx` vs `yolov8s.onnx`).
-- **Ingestion Buffer Governance (`buffer_configs`):** Sets the queue `capacity` and `num_producers`. Bounding the capacity protects the edge host against memory exhaustion during unexpected network or processing spikes.
-- **Inference Filtering (`pipeline_configs`):** Balances detection sensitivity via `confidence_threshold` (pre-filtering background noise) and `nms_threshold` (suppressing duplicate overlapping bounding boxes).
-- **Compliance Geofencing (`zone_configs`):** Defines arbitrary $N$-point polygon vertices in pixel coordinates alongside the `min_dwell_time_seconds` required to escalate from safe presence to an alert.
-- **Telemetry Persistence (`database`):** Specifies the SQLite database destination. Database handles are managed via RAII and reset automatically on process teardown to prevent stale metric pollution.
+### 1. Model & Inference Architecture (`model`)
+- **`path`** *(string)*: Relative or absolute path to the neural network weights or plan. Supports:
+  - **Native TensorRT Plans (`.engine`)**: e.g., `models/yolov8n_f16.engine`, `models/yolov8s_fp16.engine`.
+  - **ONNX Models (`.onnx`)**: e.g., `models/yolov8n.onnx`, `models/yolov8s.onnx`, `models/yolov8n_int8.onnx`.
+- **`onnx_path`** *(string, optional)*: Explicit fallback ONNX path used if the primary `.engine` plan is missing or incompatible. If omitted, EdgeStream automatically deduces the matching ONNX model from the same directory.
+- **`backend`** *(string)*: Execution tier preference:
+  - `"AUTO"`: **(Recommended)** Executes the strict 3-tier fallback sequence: `.engine` (TensorRT) $\rightarrow$ ONNX on GPU (CUDA EP) $\rightarrow$ ONNX on CPU.
+  - `"ENGINE"`: Prioritizes native TensorRT `.engine` execution on GPU Tensor Cores (falls back to ONNX GPU/CPU if engine fails).
+  - `"CUDA"`: Forces ONNX Runtime with NVIDIA CUDA Execution Provider (falls back to CPU if CUDA fails).
+  - `"CPU"`: Bypasses GPU entirely and runs via CPU (OpenCV DNN / ONNX Runtime CPU).
+
+### 2. Ingestion Buffer Governance (`buffer_configs`)
+- **`capacity`** *(integer)*: Maximum number of pre-allocated frame slots in the lossy circular ring buffer (default: `50`). Protects system RAM against memory exhaustion when producer ingestion outpaces consumer processing.
+- **`num_producers`** *(integer)*: Number of concurrent producer threads feeding the buffer (default: `1`).
+
+### 3. Image Dimensions (`image_configs`)
+- **`image_width`** *(integer)*: Input tensor width expected by the model architecture (default: `640`).
+- **`image_height`** *(integer)*: Input tensor height expected by the model architecture (default: `640`).
+
+### 4. Detection & Execution Pipeline (`pipeline_configs`)
+- **`score_threshold`** *(float)*: Minimum confidence threshold required for class scores during bounding box filtering (default: `0.30`).
+- **`nms_threshold`** *(float)*: Intersection-over-Union (IoU) overlap threshold used during Non-Maximum Suppression to eliminate duplicate bounding boxes (default: `0.45`).
+- **`confidence_threshold`** *(float)*: Initial confidence filter applied to candidate anchor detections before NMS (default: `0.30`).
+- **`realtime_pacing`** *(boolean)*:
+  - `true`: Paces the producer thread to match the video stream's native frame rate (~33.3 ms/frame for 30 FPS), accurately simulating a live RTSP or USB camera feed.
+  - `false`: Disables producer sleep, feeding frames at maximum CPU decoding speed to benchmark raw GPU compute throughput and saturation limits.
+- **`headless`** *(boolean)*:
+  - `false`: Launches a scaled 1280×720 HighGUI window rendering bounding boxes, track IDs, dwell times, and HUD metrics.
+  - `true`: Disables window rendering entirely, logging metrics to stdout for headless edge servers or CLI benchmarking.
+
+### 5. Zone Geofencing & Compliance (`zone_configs`)
+- **`min_dwell_time_seconds`** *(float)*: Loitering threshold in seconds required for a tracked object inside the polygon to escalate from safe presence to a violation alert (turns box and boundary **RED**; default: `3.0`).
+- **`grace_period_seconds`** *(float)*: Temporal grace window in seconds (default: `0.75`). Prevents accumulated dwell time from resetting to zero during momentary occlusions or transient detection flickers.
+- **`polygon`** *(list of [x, y])*: Ordered list of 2D vertex coordinates in pixel space defining an arbitrary convex or concave geofenced boundary.
+
+### 6. Relational Telemetry Storage (`database`)
+- **`path`** *(string)*: Destination file path for the ephemeral SQLite3 operational telemetry database (default: `database/EdgeStream_data.db`). Reset on process teardown to prevent stale metric pollution.
 
 ---
 
 ## Verification & Systems Safety
 
-The automated test suite ([tests/tests.cpp](file:///home/skandan-c-y/CLionProjects/EdgeStream/tests/tests.cpp)) covers the core failure modes of edge pipelines without hardware camera dependencies:
+The automated test suite ([tests/tests.cpp](file:///home/skandan-c-y/CLionProjects/EdgeStream/tests/tests.cpp)) covers the core failure modes of edge pipelines across **16 comprehensive test cases**:
 
 ```text
-[==========] Running 12 tests from 6 test suites ran. (471 ms total)
-[  PASSED  ] 12 tests.
+[==========] Running 16 tests from 6 test suites ran. (3836 ms total)
+[  PASSED  ] 16 tests.
 ```
 
-### Major Concerns Addressed by Verification Suite:
+### Coverage Highlights:
 
-1. **Concurrency Safety & Deadlock Prevention:** Multi-threaded stress tests push 1,000 frames concurrently across multiple producers to assert zero race conditions. Graceful shutdown tests assert that `stop()` unblocks blocked consumers in under 100 ms.
-2. **Buffer Overrun & Memory Protection:** Verifies that overflowing a full queue cleanly evicts the oldest elements, increments the dropped counter, and retains strict FIFO ordering for remaining elements.
-3. **Temporal Identity Stability:** Simulates moving targets across synthetic frames to verify that track IDs remain sticky and do not swap during inter-frame displacement.
-4. **Track Lifecycle Pruning:** Verifies that temporarily occluded tracks are retained for up to `max_lost_frames`, after which stale memory records are pruned.
-5. **Spatial Compliance Mathematics:** Validates raycasting point-in-polygon containment and ensures dwell-time clocks trigger violation alerts only when thresholds are breached.
-6. **Telemetry Transactional Integrity:** Validates SQLite schema generation, multi-column metric logging, and aggregate mathematical queries.
+1. **Multi-Backend Inference Verification (`DetectorTest`):**
+   - `ONNX_CPU_ExecutionAndDetection`: Tests OpenCV DNN / ORT CPU execution and tensor extraction.
+   - `ONNX_GPU_ExecutionAndDetection`: Tests NVIDIA CUDA Execution Provider and device memory transfers.
+   - `TensorRT_Engine_GPU_ExecutionAndDetection`: Tests native TensorRT 11 C++ execution (`deserializeCudaEngine`, `enqueueV3`) on Tensor Cores.
+   - `AutomaticFallbackSequenceFromMissingEngineToONNX`: Simulates missing engine files and verifies seamless fallback to ONNX GPU / CPU without crashing.
+2. **Concurrency Safety & Deadlock Prevention (`RingBufferConcurrencyTest`):** Multi-threaded stress tests push 1,000 frames concurrently across multiple producers to assert zero race conditions.
+3. **Buffer Overrun & Memory Protection (`RingBufferTest`):** Verifies that overflowing a full queue cleanly evicts the oldest elements, increments the dropped counter, and retains strict FIFO ordering.
+4. **Temporal Identity Stability & Pruning (`TrackerTest`):** Asserts sticky track IDs across inter-frame displacement and validates 3-frame occlusion coasting.
+5. **Spatial Compliance Mathematics (`ZoneMonitorTest`):** Validates point-in-polygon containment and ensures dwell-time clocks trigger alerts only when thresholds are breached.
+6. **Telemetry Transactional Integrity (`DatabaseTest`):** Validates SQLite schema generation, multi-column metric logging, and aggregate mathematical queries.
 
 ---
 
 ## Build & Execution
 
-### 1. System Prerequisites
+### 1. Prerequisites
 
-Install the required C++20 build tools and native dependencies (tested on Ubuntu 22.04 / 24.04 LTS):
+Install the required C++20 build tools and native dependencies (Ubuntu 22.04 / 24.04 LTS):
 
 ```bash
 sudo apt-get update && sudo apt-get install -y \
@@ -213,7 +246,7 @@ sudo apt-get update && sudo apt-get install -y \
     libyaml-cpp-dev
 ```
 
-_(Optional for GPU acceleration):_ Ensure NVIDIA drivers and CUDA Toolkit are installed on your host system:
+Ensure NVIDIA drivers and CUDA Toolkit are installed on your host system:
 
 ```bash
 nvidia-smi
@@ -222,109 +255,89 @@ nvcc --version
 
 ---
 
-### 2. ONNX Runtime Setup
+### 2. Model Provisioning & TensorRT Engine Compilation
 
-EdgeStream links directly against the Microsoft ONNX Runtime C++ API. Download and unpack the release tarball for your target architecture into the `onnxruntime/` directory (the sanitized `CMakeLists.txt` automatically discovers any unpacked archive inside `onnxruntime/`):
+> [!IMPORTANT]
+> **No Pre-Compiled Model Binaries Shipped:** EdgeStream does **not** ship with pre-compiled model binaries or neural network weights (neither `.pt`, `.onnx`, nor `.engine`). Users are expected to supply their own models regardless of format (`.pt`, `.onnx`, or custom fine-tuned weights).
 
-#### Option A: GPU Acceleration (CUDA / Tensor Cores — Recommended)
+To streamline model preparation, EdgeStream includes a dedicated compilation tool ([models/build_engine.py](file:///home/skandan-c-y/CLionProjects/EdgeStream/models/build_engine.py)) that automatically converts PyTorch (`.pt`) or ONNX models into hardware-optimized TensorRT `.engine` execution plans and places them directly into `models/`.
 
+#### Option A: Interactive Wizard (Simplest)
+Simply run the script with no arguments. It will prompt you for the model specs and compile the engine:
 ```bash
-mkdir -p onnxruntime && cd onnxruntime
-# Example: ONNX Runtime GPU build (adjust version tag if necessary)
-wget https://github.com/microsoft/onnxruntime/releases/download/v1.18.0/onnxruntime-linux-x64-gpu-1.18.0.tgz
-tar -xvf onnxruntime-linux-x64-gpu-1.18.0.tgz
-cd ..
+python3 models/build_engine.py
+```
+```text
+[INFO] EdgeStream TensorRT Engine Builder
+[PROMPT] Enter model name or path (e.g. yolov8n, yolov8s, path/to/model.pt or .onnx) [default: yolov8n]: yolov8n
+[PROMPT] Target precision (fp16 / fp32) [default: fp16]: fp16
+[PROMPT] Input image size (square dimension, e.g. 640) [default: 640]: 640
+[PROMPT] Maximum GPU workspace memory in GB [default: 2]: 2
+[PROMPT] Output directory [default: models/]: models/
+[INFO] Target model: yolov8n
+[INFO] Target precision: fp16
+[INFO] Input resolution: 640x640
+[INFO] Workspace memory limit: 2 GB
+[INFO] Output directory: /home/skandan-c-y/CLionProjects/EdgeStream/models
+[STAGE 1/2] Converting/verifying ONNX representation...
+[STAGE 2/2] Compiling TensorRT execution plan (FP16)...
+[SUCCESS] Engine successfully compiled and serialized: models/yolov8n_fp16.engine
 ```
 
-#### Option B: CPU Execution
-
+#### Option B: Non-Interactive CLI Flags
+You can also supply all model specifications directly via CLI flags:
 ```bash
-mkdir -p onnxruntime && cd onnxruntime
-wget https://github.com/microsoft/onnxruntime/releases/download/v1.18.0/onnxruntime-linux-x64-1.18.0.tgz
-tar -xvf onnxruntime-linux-x64-1.18.0.tgz
-cd ..
-```
+# Build YOLOv8n FP16 engine from PyTorch weights
+python3 models/build_engine.py --model yolov8n --precision fp16
 
-> [!TIP]
-> If you already have ONNX Runtime installed system-wide or in a custom directory, you can simply pass `-DORT_ROOT=/path/to/onnxruntime` during the CMake configuration step.
+# Build YOLOv8s FP16 engine with 4 GB workspace
+python3 models/build_engine.py --model yolov8s --precision fp16 --workspace 4
+
+# Compile an existing custom ONNX model directly
+python3 models/build_engine.py --onnx models/my_detector.onnx --precision fp16 --imgsz 640
+
+# Show all available flags
+python3 models/build_engine.py --help
+```
 
 ---
 
-### 3. Build Instructions
+### 3. Build Instructions (C++ Pipeline)
 
-Configure and compile the engine using CMake:
+Configure and compile EdgeStream using CMake:
 
 ```bash
 # 1. Configure build with Release optimizations (-O3 -march=native)
-cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake -B cmake-build-release -DCMAKE_BUILD_TYPE=Release
 
-# Note: If ONNX Runtime is at a custom path:
-# cmake -B build -DCMAKE_BUILD_TYPE=Release -DORT_ROOT=/opt/onnxruntime
-
-# 2. Build the main application and automated test suite
-cmake --build build --config Release -j$(nproc)
+# 2. Build the primary pipeline application and automated test suite
+cmake --build cmake-build-release --config Release -j$(nproc)
 ```
 
-Binaries will be placed in the `build/` directory:
-
-- `build/main`: Primary multi-threaded ingestion and edge analytics engine.
-- `build/run_tests`: Standalone GoogleTest verification suite.
+Compiled binaries will be generated in `cmake-build-release/`:
+- `cmake-build-release/main`: Primary multi-threaded edge analytics engine.
+- `cmake-build-release/run_tests`: Standalone GoogleTest verification suite.
 
 ---
 
 ### 4. Running the Pipeline
 
-#### A. Running on Video Files or Test Streams
-
 ```bash
-# Process pre-recorded benchmark video
-./build/main assets/traffic.mp4
+# Run with default settings from config.yaml
+./cmake-build-release/main assets/traffic2_30fps.mp4
 
-# Or test with the sparse target video
-./build/main assets/2cats.mp4
+# Run in uncapped benchmark mode (full GPU saturation)
+./cmake-build-release/main assets/traffic2_30fps.mp4 --uncapped
+
+# Run in headless mode (no GUI window rendering overhead)
+./cmake-build-release/main assets/traffic2_30fps.mp4 --headless --uncapped
+
+# Run on live USB webcam
+./cmake-build-release/main 0
+
+# Run the automated verification test suite (16 tests)
+./cmake-build-release/run_tests
 ```
-
-#### B. Running on Live Camera Feeds
-
-```bash
-# Connect to default V4L2 USB camera index 0
-./build/main 0
-
-# Connect to RTSP IP camera feed
-./build/main rtsp://admin:password@192.168.1.100:554/stream1
-```
-
-#### C. Running Automated Unit & Concurrency Tests
-
-Run the standalone GoogleTest suite (12 tests covering ring buffer eviction, multi-threaded stress tests, YOLO tensor parsing, IoU tracker association, polygon zone math, and SQLite telemetry):
-
-```bash
-./build/run_tests
-```
-
----
-
-### 5. Switching Hardware Backends & Models
-
-All pipeline settings are controlled via `config.yaml` without recompilation:
-
-```yaml
-# config.yaml
-model:
-  backend: "CUDA" # Set to "CUDA" for NVIDIA GPU or "CPU" for OpenCV CPU fallback
-  model_path: "models/yolov8s.onnx" # Switch between "models/yolov8n.onnx" and "models/yolov8s.onnx"
-  confidence_threshold: 0.50
-  nms_threshold: 0.45
-
-buffer_configs:
-  capacity: 50 # Bound ring buffer queue depth to prevent host memory exhaustion
-  num_producers: 1
-
-zone_configs:
-  min_dwell_time_seconds: 3.0 # Trigger loitering violation after target stays 3s in polygon
-```
-
-To switch to CPU mode, set `backend: "CPU"` in `config.yaml`. EdgeStream will automatically route inference through OpenCV DNN with CPU optimizations and skip CUDA initialization.
 
 ---
 
@@ -332,23 +345,24 @@ To switch to CPU mode, set `backend: "CPU"` in `config.yaml`. EdgeStream will au
 
 ```text
 EdgeStream/
-├── assets/                 # Validation imagery and benchmark video streams
-├── config.yaml             # Runtime pipeline configuration
+├── assets/                 # Video streams and benchmark assets
+├── config.yaml             # Runtime pipeline configuration (backends, pacing, geofences)
 ├── database/               # Ephemeral SQLite3 operational telemetry storage
 ├── include/
 │   ├── database.hpp        # RAII SQLite3 telemetry interface
-│   ├── detector.hpp        # ONNX Runtime CUDA / OpenCV DNN inference interface
-│   ├── ringBuffer.hpp      # Zero-allocation, lossy runtime-dynamic ring buffer
-│   ├── tracker.hpp         # Multi-object IoU data association interface
+│   ├── detector.hpp        # 3-tier fallback inference engine (TensorRT / ONNX CUDA / CPU)
+│   ├── ringBuffer.hpp      # Zero-allocation, lossy runtime-dynamic circular buffer
+│   ├── tracker.hpp         # Multi-object IoU data association interface with coasting
 │   └── zoneMonitor.hpp     # Raycasting polygon inclusion & loitering engine
-├── models/                 # Neural network ONNX weights (YOLOv8n, YOLOv8s)
+├── models/
+│   └── build_engine.py     # Interactive & CLI TensorRT engine builder and ONNX exporter
 ├── src/
-│   ├── database.cpp        # SQLite schema creation & aggregation queries
-│   ├── detector.cpp        # YOLOv8 tensor parsing, blob prep, and NMS
+│   ├── database.cpp        # SQLite schema creation & aggregate queries
+│   ├── detector.cpp        # TensorRT 11 C++ execution, ONNX fallback, and NMS
 │   ├── tracker.cpp         # Frame-to-frame tracking & lifecycle state machine
 │   └── zoneMonitor.cpp     # Point-in-polygon math & alert rendering
 ├── tests/
 │   └── tests.cpp           # GoogleTest concurrency, inference, and compliance suite
-├── CMakeLists.txt          # Unified build script
+├── CMakeLists.txt          # Unified build script with dynamic RPATH & CUDA discovery
 └── main.cpp                # Decoupled Producer-Consumer pipeline entry point
 ```

@@ -71,9 +71,25 @@ find_library(ORT_LIB
     REQUIRED
 )
 
+# TensorRT Discovery (Headers in ./tensorrt/include, Libs in ./tensorrt/lib)
+set(TRT_INCLUDE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/tensorrt/include")
+find_library(TRT_LIB
+    NAMES nvinfer
+    HINTS "${CMAKE_CURRENT_SOURCE_DIR}/tensorrt/lib"
+          "/usr/local/tensorrt/lib"
+          "/usr/lib/x86_64-linux-gnu"
+)
+
 # Configure dynamic runtime library paths (RPATH) to resolve dependencies cleanly
 get_filename_component(ORT_LIB_DIR "${ORT_LIB}" DIRECTORY)
 set(APP_RPATH "${ORT_LIB_DIR}")
+if(TRT_LIB)
+    get_filename_component(TRT_LIB_DIR "${TRT_LIB}" DIRECTORY)
+    list(APPEND APP_RPATH "${TRT_LIB_DIR}")
+    message(STATUS "TensorRT library found: ${TRT_LIB}")
+else()
+    message(STATUS "TensorRT library not found; TensorRT support disabled.")
+endif()
 if(CUDA_LIB)
     if(TARGET CUDA::cudart)
         # CUDAToolkit target is handled automatically by CMake
@@ -104,12 +120,14 @@ set(CORE_SOURCES
 add_executable(main main.cpp ${CORE_SOURCES})
 target_include_directories(main PRIVATE
     include
+    ${TRT_INCLUDE_DIR}
     ${ORT_INCLUDE_DIR}
     ${OpenCV_INCLUDE_DIRS}
     ${SQLite3_INCLUDE_DIRS}
     ${CUDA_INC}
 )
 target_link_libraries(main PRIVATE
+    ${TRT_LIB}
     ${ORT_LIB}
     ${OpenCV_LIBS}
     ${SQLite3_LIBRARIES}
@@ -130,6 +148,7 @@ target_compile_options(main PRIVATE
 add_executable(run_tests tests/tests.cpp ${CORE_SOURCES})
 target_include_directories(run_tests PRIVATE
     include
+    ${TRT_INCLUDE_DIR}
     ${ORT_INCLUDE_DIR}
     ${OpenCV_INCLUDE_DIRS}
     ${SQLite3_INCLUDE_DIRS}
@@ -137,6 +156,7 @@ target_include_directories(run_tests PRIVATE
 )
 target_link_libraries(run_tests PRIVATE
     GTest::gtest_main
+    ${TRT_LIB}
     ${ORT_LIB}
     ${OpenCV_LIBS}
     ${SQLite3_LIBRARIES}
@@ -159,17 +179,19 @@ target_compile_options(run_tests PRIVATE
 include(GoogleTest)
 gtest_discover_tests(run_tests)
 
-# Optional Trial Benchmarking Target
+# Optional Trial Benchmarking Target (Supports Native TensorRT .engine and ONNX) (for internal use only)
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/trial.cpp")
     add_executable(trials trial.cpp ${CORE_SOURCES})
     target_include_directories(trials PRIVATE
         include
+        ${TRT_INCLUDE_DIR}
         ${ORT_INCLUDE_DIR}
         ${OpenCV_INCLUDE_DIRS}
         ${SQLite3_INCLUDE_DIRS}
         ${CUDA_INC}
     )
     target_link_libraries(trials PRIVATE
+        ${TRT_LIB}
         ${ORT_LIB}
         ${OpenCV_LIBS}
         ${SQLite3_LIBRARIES}

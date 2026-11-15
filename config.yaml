@@ -1,31 +1,122 @@
+# ==============================================================================
+# EdgeStream Pipeline Configuration File
+# Controls video ingestion, inference backends, tracking, and zone compliance.
+#
+# IMPORTANT: Kindly change the file according to availability of models on your system.
+# Mention of models in the file DOES NOT reflect the availability of models shipped with the project.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# Operational Telemetry Database
+# ------------------------------------------------------------------------------
 database:
+  # Destination file path for the ephemeral SQLite3 operational telemetry database.
+  # EdgeStream records per-frame timestamps, queue size, FPS, and drops here.
   path: "database/EdgeStream_data.db"
 
+# ------------------------------------------------------------------------------
+# Model & Inference Backend Configuration
+# ------------------------------------------------------------------------------
 model:
-  path: "models/yolov8s.onnx"
-  backend: "CUDA"
+  # Path to the primary neural network model weights or serialized plan.
+  # Supports native TensorRT plans (.engine) or ONNX models (.onnx):
+  # - models/yolov8n_fp16.engine
+  # - models/yolov8s_fp16.engine
+  # - models/yolov8n.onnx
+  # - models/yolov8s.onnx
+  path: "models/yolov8n_fp16.engine"
 
+  # Optional fallback ONNX path. Used if the primary .engine plan is missing,
+  # corrupt, or compiled for a different GPU architecture.
+  # If left empty, EdgeStream automatically deduces the matching ONNX name.
+  onnx_path: "models/yolov8n.onnx"
+
+  # Backend execution mode and fallback sequence:
+  # - AUTO:   (Recommended) Strict 3-tier fallback:
+  #           1. TensorRT .engine on GPU Tensor Cores ->
+  #           2. ONNX Runtime on GPU (CUDA EP) ->
+  #           3. ONNX / OpenCV DNN on CPU
+  # - ENGINE: Prioritize native TensorRT .engine plan (falls back to ONNX GPU/CPU if engine fails)
+  # - CUDA:   Force ONNX Runtime with NVIDIA CUDA EP (falls back to CPU if CUDA fails)
+  # - CPU:    Force CPU execution (OpenCV DNN / ONNX Runtime CPU)
+  backend: "ENGINE"
+
+# ------------------------------------------------------------------------------
+# Bounded Ring Buffer Governance (Ingestion Shock Absorber)
+# ------------------------------------------------------------------------------
 buffer_configs:
+  # Maximum number of pre-allocated frame slots in the lossy circular ring buffer.
+  # Implements drop-oldest eviction: when full, new frames overwrite the oldest slot
+  # to prevent memory exhaustion (OOM) and guarantee fresh real-time processing.
   capacity: 50
+
+  # Number of concurrent producer threads decoding and feeding the ring buffer.
   num_producers: 1
 
+# ------------------------------------------------------------------------------
+# Input Image Dimensions
+# ------------------------------------------------------------------------------
 image_configs:
+  # Path for standalone image inference tests (legacy / optional).
   image_path: "assets/cats2."
+
+  # Square input tensor dimensions expected by the YOLO network architecture.
   image_width: 640
   image_height: 640
 
+# ------------------------------------------------------------------------------
+# Pipeline & Detection Filtering Thresholds
+# ------------------------------------------------------------------------------
 pipeline_configs:
+  # Minimum class confidence score required to accept candidate bounding boxes.
   score_threshold: 0.3
+
+  # Intersection-over-Union (IoU) overlap threshold used by Non-Maximum Suppression (NMS)
+  # to filter redundant overlapping detections for the same physical entity.
   nms_threshold: 0.45
+
+  # Objectness confidence threshold applied prior to NMS.
   confidence_threshold: 0.3
 
+  # Stream Ingestion Pacing Toggle:
+  # - true:  Paces frame decoding to match native video FPS (~33.3 ms/frame for 30 FPS).
+  #          Accurately simulates live camera streams (RTSP / USB webcam).
+  # - false: Disables ingestion throttling, flooding the buffer at maximum CPU decode speed
+  #          to measure peak GPU compute saturation and throughput limits.
+  realtime_pacing: false
+
+  # GUI Rendering Display Mode:
+  # - false: Launches a responsive 1280x720 OpenCV HighGUI window rendering bounding boxes,
+  #          track IDs, dwell timers, and real-time HUD telemetry.
+  # - true:  Disables GUI window rendering completely; outputs telemetry to stdout.
+  #          Recommended for headless edge servers and maximum benchmark throughput.
+  headless: false
+
+# ------------------------------------------------------------------------------
+# Spatial-Temporal Zone Geofencing & Compliance
+# ------------------------------------------------------------------------------
 zone_configs:
+  # Minimum dwell time threshold (in seconds).
+  # Once a tracked object resides inside the designated polygon for longer than this
+  # duration, its bounding box and the zone boundary turn RED to flag a loitering violation.
   min_dwell_time_seconds: 3.0
+
+  # Temporal occlusion grace window (in seconds).
+  # Prevents accumulated dwell time from resetting to zero during momentary tracking drops
+  # or transient detection flickers. Dwell time is preserved if re-detected within this window.
+  grace_period_seconds: 0.75
+
+  # Polygon vertex coordinates in pixel space [X, Y].
+  # Defines the virtual geofence boundary checked via point-in-polygon raycasting.
   polygon:
     - [150, 150]
     - [1000, 150]
     - [1000, 2000]
     - [150, 2000]
 
+# ------------------------------------------------------------------------------
+# Legacy / Secondary Database Path (Optional)
+# ------------------------------------------------------------------------------
 database_configs:
+  # Alternative database configuration block for backwards compatibility.
   database_path: "database/EdgeStream_data.db"
