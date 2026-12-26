@@ -1,11 +1,19 @@
 #include "../include/zoneMonitor.hpp"
+#include <algorithm>
+#include <chrono>
 #include <unordered_set>
 
 ZoneMonitor::ZoneMonitor(ZoneConfig config)
     : config_(std::move(config)) {}
 
 std::vector<ZoneAlert> ZoneMonitor::update(const std::vector<TrackedObject>& tracks) {
-    auto now = std::chrono::steady_clock::now();
+    double wall_sec = std::chrono::duration<double>(
+        std::chrono::steady_clock::now().time_since_epoch()
+    ).count();
+    return update(tracks, wall_sec);
+}
+
+std::vector<ZoneAlert> ZoneMonitor::update(const std::vector<TrackedObject>& tracks, double stream_time_seconds) {
     std::vector<ZoneAlert> active_alerts;
     std::unordered_set<int> present_in_zone_ids;
 
@@ -33,13 +41,14 @@ std::vector<ZoneAlert> ZoneMonitor::update(const std::vector<TrackedObject>& tra
 
             // Record entry timestamp if newly entered or previously purged
             if (entry_timestamps_.find(track.track_id) == entry_timestamps_.end()) {
-                entry_timestamps_[track.track_id] = now;
+                entry_timestamps_[track.track_id] = stream_time_seconds;
             }
-            last_seen_timestamps_[track.track_id] = now;
+            last_seen_timestamps_[track.track_id] = stream_time_seconds;
 
-            auto elapsed_sec = std::chrono::duration<float>(
-                now - entry_timestamps_[track.track_id]
-            ).count();
+            float elapsed_sec = std::max(
+                0.0f,
+                static_cast<float>(stream_time_seconds - entry_timestamps_[track.track_id])
+            );
 
             ZoneAlert alert;
             alert.track_id = track.track_id;
@@ -57,7 +66,10 @@ std::vector<ZoneAlert> ZoneMonitor::update(const std::vector<TrackedObject>& tra
         if (present_in_zone_ids.find(track_id) == present_in_zone_ids.end()) {
             auto last_seen_it = last_seen_timestamps_.find(track_id);
             if (last_seen_it != last_seen_timestamps_.end()) {
-                float absent_sec = std::chrono::duration<float>(now - last_seen_it->second).count();
+                float absent_sec = std::max(
+                    0.0f,
+                    static_cast<float>(stream_time_seconds - last_seen_it->second)
+                );
                 if (absent_sec >= config_.grace_period_seconds) {
                     last_seen_timestamps_.erase(last_seen_it);
                     it = entry_timestamps_.erase(it);
