@@ -325,6 +325,7 @@ TEST(DetectorTest, ONNX_CPU_ExecutionAndDetection) {
  * and use_cuda=true. Verifies that the active backend resolves to ONNX_CUDA, streams input
  * tensors to device VRAM, performs inference on CUDA cores, and asserts valid detections.
  */
+#ifdef EDGESTREAM_HAS_CUDA
 TEST(DetectorTest, ONNX_GPU_ExecutionAndDetection) {
     int device_count = 0;
     cudaError_t cuda_status = cudaGetDeviceCount(&device_count);
@@ -360,6 +361,7 @@ TEST(DetectorTest, ONNX_GPU_ExecutionAndDetection) {
         EXPECT_FALSE(det.class_name.empty());
     }
 }
+#endif
 
 /**
  * @test DetectorTest.TensorRT_Engine_GPU_ExecutionAndDetection
@@ -370,6 +372,7 @@ TEST(DetectorTest, ONNX_GPU_ExecutionAndDetection) {
  * tensor address binding, asynchronous execution on a dedicated CUDA stream, and
  * asserts high-confidence object detection recall.
  */
+#if defined(EDGESTREAM_HAS_TENSORRT) && defined(EDGESTREAM_HAS_CUDA)
 TEST(DetectorTest, TensorRT_Engine_GPU_ExecutionAndDetection) {
     int device_count = 0;
     cudaError_t cuda_status = cudaGetDeviceCount(&device_count);
@@ -409,6 +412,7 @@ TEST(DetectorTest, TensorRT_Engine_GPU_ExecutionAndDetection) {
         EXPECT_FALSE(det.class_name.empty());
     }
 }
+#endif
 
 /**
  * @test DetectorTest.AutomaticFallbackSequenceFromMissingEngineToONNX

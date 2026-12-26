@@ -80,23 +80,32 @@ find_library(TRT_LIB
           "/usr/lib/x86_64-linux-gnu"
 )
 
+set(EDGESTREAM_COMPILE_DEFS "")
+
 # Configure dynamic runtime library paths (RPATH) to resolve dependencies cleanly
 get_filename_component(ORT_LIB_DIR "${ORT_LIB}" DIRECTORY)
 set(APP_RPATH "${ORT_LIB_DIR}")
-if(TRT_LIB)
+if(TRT_LIB AND EXISTS "${TRT_INCLUDE_DIR}/NvInfer.h")
     get_filename_component(TRT_LIB_DIR "${TRT_LIB}" DIRECTORY)
     list(APPEND APP_RPATH "${TRT_LIB_DIR}")
+    list(APPEND EDGESTREAM_COMPILE_DEFS EDGESTREAM_HAS_TENSORRT=1)
     message(STATUS "TensorRT library found: ${TRT_LIB}")
 else()
-    message(STATUS "TensorRT library not found; TensorRT support disabled.")
+    set(TRT_LIB "")
+    set(TRT_INCLUDE_DIR "")
+    message(STATUS "TensorRT library or NvInfer.h not found; TensorRT support disabled.")
 endif()
 if(CUDA_LIB)
+    list(APPEND EDGESTREAM_COMPILE_DEFS EDGESTREAM_HAS_CUDA=1)
     if(TARGET CUDA::cudart)
         # CUDAToolkit target is handled automatically by CMake
     else()
         get_filename_component(CUDA_LIB_DIR "${CUDA_LIB}" DIRECTORY)
         list(APPEND APP_RPATH "${CUDA_LIB_DIR}")
     endif()
+else()
+    set(CUDA_LIB "")
+    set(CUDA_INC "")
 endif()
 
 # Fetch GoogleTest
@@ -139,6 +148,9 @@ set_target_properties(main PROPERTIES
     BUILD_RPATH "${APP_RPATH}"
     INSTALL_RPATH "${APP_RPATH}"
 )
+target_compile_definitions(main PRIVATE
+    ${EDGESTREAM_COMPILE_DEFS}
+)
 target_compile_options(main PRIVATE
     $<$<CONFIG:Debug,GDebug>:-g -O0 -march=native>
     $<$<CONFIG:Release,GRelease>:-g -O3 -march=native>
@@ -170,6 +182,7 @@ set_target_properties(run_tests PROPERTIES
 )
 target_compile_definitions(run_tests PRIVATE
     PROJECT_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    ${EDGESTREAM_COMPILE_DEFS}
 )
 target_compile_options(run_tests PRIVATE
     $<$<CONFIG:Debug,GDebug>:-g -O0 -march=native>
@@ -202,6 +215,9 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/trial.cpp")
     set_target_properties(trials PROPERTIES
         BUILD_RPATH "${APP_RPATH}"
         INSTALL_RPATH "${APP_RPATH}"
+    )
+    target_compile_definitions(trials PRIVATE
+        ${EDGESTREAM_COMPILE_DEFS}
     )
     target_compile_options(trials PRIVATE
         $<$<CONFIG:Debug,GDebug>:-g -O0 -march=native>

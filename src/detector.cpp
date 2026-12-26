@@ -8,6 +8,7 @@
 #include <array>
 #include <iomanip>
 
+#if defined(EDGESTREAM_HAS_TENSORRT) && defined(EDGESTREAM_HAS_CUDA)
 namespace {
 
 class TRTLogger : public nvinfer1::ILogger {
@@ -22,6 +23,7 @@ public:
 static TRTLogger gTRTLogger;
 
 } // anonymous namespace
+#endif
 
 const std::vector<std::string>& Detector::get_coco_labels() {
     static const std::vector<std::string> coco_labels = {
@@ -127,6 +129,7 @@ Detector::Detector(const DetectorConfig& config)
     std::cout << "[INFO] Configured Model: " << config_.model_path << " (Backend preference: " << config_.backend << ")\n";
 
     // Step 1: Attempt Native TensorRT .engine
+#if defined(EDGESTREAM_HAS_TENSORRT) && defined(EDGESTREAM_HAS_CUDA)
     if (allow_engine && !engine_candidate.empty()) {
         try {
             if (init_tensorrt(engine_candidate)) {
@@ -142,8 +145,15 @@ Detector::Detector(const DetectorConfig& config)
     } else if (allow_engine) {
         std::cout << "[INFO] No compatible .engine plan found. Falling back to ONNX on GPU...\n";
     }
+#else
+    (void)engine_candidate;
+    if (allow_engine) {
+        std::cout << "[INFO] TensorRT support not compiled in. Falling back to ONNX...\n";
+    }
+#endif
 
     // Step 2: Attempt ONNX on GPU via ONNX Runtime CUDA Execution Provider
+#ifdef EDGESTREAM_HAS_CUDA
     if (allow_onnx_gpu && !onnx_candidate.empty()) {
         try {
             if (init_onnx_cuda(onnx_candidate)) {
@@ -161,6 +171,11 @@ Detector::Detector(const DetectorConfig& config)
     } else if (allow_onnx_gpu) {
         std::cout << "[INFO] No compatible ONNX model found for GPU. Falling back to CPU...\n";
     }
+#else
+    if (allow_onnx_gpu) {
+        std::cout << "[INFO] CUDA support not compiled in. Falling back to CPU...\n";
+    }
+#endif
 
     // Step 3: Attempt ONNX on CPU (OpenCV DNN / ONNX Runtime CPU)
     if (allow_onnx_cpu && !onnx_candidate.empty()) {
@@ -180,9 +195,12 @@ Detector::Detector(const DetectorConfig& config)
 }
 
 Detector::~Detector() {
+#if defined(EDGESTREAM_HAS_TENSORRT) && defined(EDGESTREAM_HAS_CUDA)
     cleanup_cuda();
+#endif
 }
 
+#if defined(EDGESTREAM_HAS_TENSORRT) && defined(EDGESTREAM_HAS_CUDA)
 void Detector::cleanup_cuda() {
     if (d_input_) {
         cudaFree(d_input_);
@@ -256,7 +274,9 @@ bool Detector::init_tensorrt(const std::string& engine_path) {
     active_model_path_ = engine_path;
     return true;
 }
+#endif
 
+#ifdef EDGESTREAM_HAS_CUDA
 bool Detector::init_onnx_cuda(const std::string& onnx_path) {
     if (!std::filesystem::exists(onnx_path)) return false;
 
@@ -276,6 +296,7 @@ bool Detector::init_onnx_cuda(const std::string& onnx_path) {
     active_model_path_ = onnx_path;
     return true;
 }
+#endif
 
 bool Detector::init_onnx_cpu(const std::string& onnx_path) {
     if (!std::filesystem::exists(onnx_path)) return false;
@@ -331,6 +352,7 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
 
     cv::Mat detections;
 
+#if defined(EDGESTREAM_HAS_TENSORRT) && defined(EDGESTREAM_HAS_CUDA)
     if (active_backend_ == BackendType::TENSORRT_ENGINE && trt_context_) {
         // 1. Native TensorRT C++ Forward Pass
         cudaMemcpyAsync(d_input_, blob.ptr<float>(), trt_input_elements_ * sizeof(float),
@@ -346,7 +368,9 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
         cv::Mat raw_mat(84, 8400, CV_32F, trt_host_output_.data());
         detections = raw_mat.t();
 
-    } else if (ort_session_) {
+    } else
+#endif
+    if (ort_session_) {
         // 2. ONNX Runtime Forward Pass (CUDA EP or CPU)
         std::array<int64_t, 4> input_shape = {1, 3, config_.input_height, config_.input_width};
         auto memory_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);

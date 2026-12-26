@@ -3,8 +3,12 @@
 #include <opencv2/opencv.hpp>
 #include <opencv2/dnn.hpp>
 #include <onnxruntime_cxx_api.h>
+#ifdef EDGESTREAM_HAS_TENSORRT
 #include <NvInfer.h>
+#endif
+#ifdef EDGESTREAM_HAS_CUDA
 #include <cuda_runtime_api.h>
+#endif
 #include <memory>
 #include <string>
 #include <vector>
@@ -34,12 +38,14 @@ struct DetectorConfig {
     std::string backend{"AUTO"}; // "AUTO", "ENGINE", "CUDA", "CPU"
 };
 
+#ifdef EDGESTREAM_HAS_TENSORRT
 struct TRTDeleter {
     template <typename T>
     void operator()(T* obj) const {
         if (obj) delete obj;
     }
 };
+#endif
 
 class Detector {
 public:
@@ -62,10 +68,14 @@ private:
     static std::string resolve_engine_candidate(const std::string& path);
     static std::string resolve_onnx_candidate(const std::string& model_path, const std::string& explicit_onnx);
 
+#if defined(EDGESTREAM_HAS_TENSORRT) && defined(EDGESTREAM_HAS_CUDA)
     bool init_tensorrt(const std::string& engine_path);
-    bool init_onnx_cuda(const std::string& onnx_path);
-    bool init_onnx_cpu(const std::string& onnx_path);
     void cleanup_cuda();
+#endif
+#ifdef EDGESTREAM_HAS_CUDA
+    bool init_onnx_cuda(const std::string& onnx_path);
+#endif
+    bool init_onnx_cpu(const std::string& onnx_path);
 
     std::vector<Detection> postprocess(const cv::Mat& detections, const cv::Size& orig_size);
 
@@ -74,6 +84,7 @@ private:
     std::string active_model_path_{};
     std::vector<std::string> labels_;
 
+#if defined(EDGESTREAM_HAS_TENSORRT) && defined(EDGESTREAM_HAS_CUDA)
     // TensorRT resources
     void* d_input_{nullptr};
     void* d_output_{nullptr};
@@ -86,6 +97,7 @@ private:
     std::unique_ptr<nvinfer1::IRuntime, TRTDeleter> trt_runtime_{nullptr};
     std::unique_ptr<nvinfer1::ICudaEngine, TRTDeleter> trt_engine_{nullptr};
     std::unique_ptr<nvinfer1::IExecutionContext, TRTDeleter> trt_context_{nullptr};
+#endif
 
     // ONNX Runtime resources
     Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "EdgeStream_YOLOv8"};

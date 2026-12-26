@@ -1,0 +1,57 @@
+name: EdgeStream CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    name: Build & Run Automated Tests
+    runs-on: ubuntu-24.04
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      contains(github.event.head_commit.message, '[run tests]') ||
+      contains(github.event.pull_request.title, '[run tests]') ||
+      contains(github.event.pull_request.body, '[run tests]')
+
+    env:
+      ORT_VERSION: "1.20.1"
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Install System Dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            curl \
+            ca-certificates \
+            libopencv-dev \
+            libsqlite3-dev \
+            libyaml-cpp-dev
+
+      - name: Download & Extract ONNX Runtime (Linux x64)
+        run: |
+          mkdir -p onnxruntime
+          curl -fsSL "https://github.com/microsoft/onnxruntime/releases/download/v${ORT_VERSION}/onnxruntime-linux-x64-${ORT_VERSION}.tgz" \
+            -o /tmp/onnxruntime.tgz
+          tar -xzf /tmp/onnxruntime.tgz -C onnxruntime
+          rm -f /tmp/onnxruntime.tgz
+
+      - name: Configure CMake (Release)
+        run: |
+          cmake -B cmake-build-release -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build Main Pipeline & Test Suite
+        run: |
+          cmake --build cmake-build-release --config Release -j$(nproc)
+
+      - name: Run Unit & Concurrency Tests
+        run: |
+          ./cmake-build-release/run_tests --gtest_filter="-DetectorTest.*"
