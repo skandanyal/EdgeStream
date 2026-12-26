@@ -1,5 +1,6 @@
 cmake-build-debug/
 cmake-build-release/
+build/
 database/
 .idea/
 instructions.md
@@ -10,4 +11,5 @@ output.jpg
 *.engine
 *.onnx
 datasets/
+runs/
 trial.cpp

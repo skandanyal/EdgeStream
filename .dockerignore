@@ -3,10 +3,14 @@ cmake-build-release
 build
 .idea
 .git
-database/*.db
+database/
 *.o
 *.a
 *.pt
 *.onnx
 *.engine
-!onnxruntime/**
+onnxruntime/
+tensorrt/
+datasets/
+runs/
+trial.cpp
