@@ -22,9 +22,17 @@ model:
   # Supports native TensorRT plans (.engine) or ONNX models (.onnx):
   # - models/yolov8n_fp16.engine
   # - models/yolov8s_fp16.engine
+  # - models/rtdetr-l_fp16.engine
   # - models/yolov8n.onnx
   # - models/yolov8s.onnx
+  # - models/rtdetr-l.onnx
   path: "models/yolov8n_fp16.engine"
+
+  # Model architecture / postprocessing format:
+  # - AUTO:   (Recommended) Auto-detects YOLO vs RT-DETR from model name or output shape
+  # - YOLO:   YOLOv8 [1, 84, 8400] output with NMS filtering
+  # - RTDETR: RT-DETR [1, 300, 84] normalized query output (NMS-free)
+  architecture: "AUTO"
 
   # Optional fallback ONNX path. Used if the primary .engine plan is missing,
   # corrupt, or compiled for a different GPU architecture.
@@ -51,15 +59,13 @@ buffer_configs:
   capacity: 50
 
   # Number of concurrent producer threads decoding and feeding the ring buffer.
+  # Note: Single-source runs automatically clamp num_producers to 1.
   num_producers: 1
 
 # ------------------------------------------------------------------------------
 # Input Image Dimensions
 # ------------------------------------------------------------------------------
 image_configs:
-  # Path for standalone image inference tests (legacy / optional).
-  image_path: "assets/cats2."
-
   # Square input tensor dimensions expected by the YOLO network architecture.
   image_width: 640
   image_height: 640
@@ -69,6 +75,9 @@ image_configs:
 # ------------------------------------------------------------------------------
 pipeline_configs:
   # Minimum class confidence score required to accept candidate bounding boxes.
+  # Note: When tracker_configs.algorithm is "BYTETRACK", main.cpp automatically lowers
+  # detector thresholds to tracker_configs.low_thresh so Stage-2 occlusion recovery
+  # receives low-confidence boxes (in "IOU" mode, this value filters detections directly).
   score_threshold: 0.3
 
   # Intersection-over-Union (IoU) overlap threshold used by Non-Maximum Suppression (NMS)
@@ -76,6 +85,9 @@ pipeline_configs:
   nms_threshold: 0.45
 
   # Objectness confidence threshold applied prior to NMS.
+  # Note: When tracker_configs.algorithm is "BYTETRACK", main.cpp automatically lowers
+  # detector thresholds to tracker_configs.low_thresh so Stage-2 occlusion recovery
+  # receives low-confidence boxes (in "IOU" mode, this value filters detections directly).
   confidence_threshold: 0.3
 
   # Stream Ingestion Pacing Toggle:
@@ -91,6 +103,39 @@ pipeline_configs:
   # - true:  Disables GUI window rendering completely; outputs telemetry to stdout.
   #          Recommended for headless edge servers and maximum benchmark throughput.
   headless: false
+
+# ------------------------------------------------------------------------------
+# Multi-Object Tracking & Kalman Filter Hyperparameters
+# ------------------------------------------------------------------------------
+tracker_configs:
+  # Tracking algorithm selection:
+  # - "BYTETRACK": Two-stage association (high + low confidence) with 8-state Kalman filter
+  # - "IOU":       Legacy greedy IoU tracker without motion prediction
+  algorithm: "BYTETRACK"
+
+  # Stage 1 (high-confidence) detection threshold. Detections >= high_thresh can
+  # match existing tracks or spawn new track IDs.
+  high_thresh: 0.50
+
+  # Stage 2 (low-confidence) floor. Detections in [low_thresh, high_thresh) are
+  # retained only to recover existing occluded tracks (never spawn new tracks).
+  low_thresh: 0.10
+
+  # Minimum IoU overlap required to associate a detection with a predicted track box.
+  match_thresh: 0.30
+
+  # Maximum consecutive lost frames before a track is permanently purged.
+  track_buffer: 30
+
+  # Maximum consecutive lost frames to keep outputting the Kalman-predicted coasting box.
+  max_coast_frames: 3
+
+  # Minimum bounding box area (in pixels^2) to filter tiny detector noise before tracking.
+  min_box_area: 10.0
+
+  # Kalman filter process/measurement noise scaling weights for position and velocity.
+  kalman_position_weight: 0.05
+  kalman_velocity_weight: 0.00625
 
 # ------------------------------------------------------------------------------
 # Spatial-Temporal Zone Geofencing & Compliance
@@ -113,10 +158,3 @@ zone_configs:
     - [1000, 150]
     - [1000, 2000]
     - [150, 2000]
-
-# ------------------------------------------------------------------------------
-# Legacy / Secondary Database Path (Optional)
-# ------------------------------------------------------------------------------
-database_configs:
-  # Alternative database configuration block for backwards compatibility.
-  database_path: "database/EdgeStream_data.db"

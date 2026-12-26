@@ -9,10 +9,28 @@
 #include "include/ringBuffer.hpp"
 #include "include/database.hpp"
 #include "include/detector.hpp"
+#include "include/byteTracker.hpp"
 #include "include/tracker.hpp"
 #include "include/zoneMonitor.hpp"
 
-void producer(RingBuffer<cv::Mat> &rb, const std::string &source, bool realtime_pacing = true) {
+struct FramePacket {
+    cv::Mat frame;
+    double stream_time_sec{0.0};
+};
+
+namespace {
+
+template <typename T>
+T yaml_get(const YAML::Node &node, const char *key, const T &default_val) {
+    if (node && node.IsMap() && node[key] && !node[key].IsNull()) {
+        return node[key].as<T>();
+    }
+    return default_val;
+}
+
+} // namespace
+
+void producer(RingBuffer<FramePacket> &rb, const std::string &source, bool realtime_pacing = true) {
     cv::VideoCapture cap;
     if (source == "0") cap.open(0);
     else cap.open(source);
@@ -27,13 +45,37 @@ void producer(RingBuffer<cv::Mat> &rb, const std::string &source, bool realtime_
     if (video_fps <= 0.0 || video_fps > 60.0) video_fps = 30.0;
     auto frame_duration = std::chrono::milliseconds(static_cast<int>(1000.0 / video_fps));
 
+    const bool is_live_camera = (source == "0");
+    const auto stream_start = std::chrono::steady_clock::now();
+    uint64_t frame_index = 0;
+    double prev_stream_sec = -1.0;
+
     cv::Mat frame;
     while (!rb.is_stopped() && cap.read(frame)) {
         if (frame.empty()) break;
-        if (!rb.push(frame, true)) break;
+
+        double stream_sec = 0.0;
+        if (is_live_camera) {
+            stream_sec = std::chrono::duration<double>(std::chrono::steady_clock::now() - stream_start).count();
+        } else {
+            double pos_ms = cap.get(cv::CAP_PROP_POS_MSEC);
+            if (pos_ms > 0.0 && (pos_ms / 1000.0) > prev_stream_sec) {
+                stream_sec = pos_ms / 1000.0;
+            } else if (prev_stream_sec < 0.0) {
+                stream_sec = 0.0;
+            } else {
+                stream_sec = std::max(prev_stream_sec + (1.0 / video_fps),
+                                      static_cast<double>(frame_index) / video_fps);
+            }
+        }
+        prev_stream_sec = stream_sec;
+        frame_index++;
+
+        FramePacket pkt{std::move(frame), stream_sec};
+        if (!rb.push(pkt, true)) break;
 
         // Pace the producer to match video framerate (only for video files, when pacing is enabled)
-        if (realtime_pacing && source != "0") {
+        if (realtime_pacing && !is_live_camera) {
             std::this_thread::sleep_for(frame_duration);
         }
     }
@@ -42,59 +84,76 @@ void producer(RingBuffer<cv::Mat> &rb, const std::string &source, bool realtime_
     rb.thread_finished();
 }
 
-void consumer(RingBuffer<cv::Mat> &rb, Database &db, const YAML::Node &config) {
+void consumer(RingBuffer<FramePacket> &rb, Database &db, const YAML::Node &config) {
     // 1. Initialize Detector with fallback (.engine -> ONNX GPU -> ONNX CPU)
     DetectorConfig det_cfg;
-    if (config["model"] && config["model"]["path"]) {
-        det_cfg.model_path = config["model"]["path"].as<std::string>();
-    } else {
-        det_cfg.model_path = "models/yolov8n_fp16.engine";
-    }
+    const YAML::Node model_cfg = config["model"];
+    det_cfg.model_path = yaml_get<std::string>(model_cfg, "path", "models/yolov8n_fp16.engine");
+    det_cfg.onnx_path = yaml_get<std::string>(model_cfg, "onnx_path", "");
+    det_cfg.architecture = yaml_get<std::string>(model_cfg, "architecture", "AUTO");
+    det_cfg.backend = yaml_get<std::string>(model_cfg, "backend", "AUTO");
+    det_cfg.use_cuda = (det_cfg.backend != "CPU");
 
-    if (config["model"] && config["model"]["onnx_path"]) {
-        det_cfg.onnx_path = config["model"]["onnx_path"].as<std::string>();
-    }
+    const YAML::Node img_cfg = config["image_configs"];
+    det_cfg.input_width = yaml_get<int>(img_cfg, "image_width", 640);
+    det_cfg.input_height = yaml_get<int>(img_cfg, "image_height", 640);
 
-    if (config["model"] && config["model"]["backend"]) {
-        det_cfg.backend = config["model"]["backend"].as<std::string>();
-        if (det_cfg.backend == "CPU") {
-            det_cfg.use_cuda = false;
-        } else {
-            det_cfg.use_cuda = true;
+    const YAML::Node pipe_cfg = config["pipeline_configs"];
+    det_cfg.score_threshold = yaml_get<float>(pipe_cfg, "score_threshold", 0.30f);
+    det_cfg.nms_threshold = yaml_get<float>(pipe_cfg, "nms_threshold", 0.45f);
+    det_cfg.confidence_threshold = yaml_get<float>(pipe_cfg, "confidence_threshold", 0.30f);
+
+    // 2. Initialize Tracker (ByteTrack + KalmanFilter by default, or legacy IoU)
+    const YAML::Node tcfg = config["tracker_configs"];
+    std::string tracker_algo = yaml_get<std::string>(tcfg, "algorithm", "BYTETRACK");
+    ByteTrackConfig byte_cfg;
+    byte_cfg.high_thresh = yaml_get<float>(tcfg, "high_thresh", 0.50f);
+    byte_cfg.low_thresh = yaml_get<float>(tcfg, "low_thresh", 0.10f);
+    byte_cfg.match_thresh = yaml_get<float>(tcfg, "match_thresh", 0.30f);
+    byte_cfg.track_buffer = yaml_get<int>(tcfg, "track_buffer", 30);
+    byte_cfg.max_coast_frames = yaml_get<int>(tcfg, "max_coast_frames", 3);
+    byte_cfg.min_box_area = yaml_get<float>(tcfg, "min_box_area", 10.0f);
+    byte_cfg.kalman_config.std_weight_position = yaml_get<float>(tcfg, "kalman_position_weight", 0.05f);
+    byte_cfg.kalman_config.std_weight_velocity = yaml_get<float>(tcfg, "kalman_velocity_weight", 0.00625f);
+
+    const bool use_bytetrack = (tracker_algo != "IOU");
+    if (use_bytetrack) {
+        // Ensure low-confidence boxes reach ByteTracker for Stage-2 occlusion recovery
+        if (det_cfg.confidence_threshold > byte_cfg.low_thresh ||
+            det_cfg.score_threshold > byte_cfg.low_thresh) {
+            std::cout << "[INFO] Lowering detector thresholds to " << byte_cfg.low_thresh
+                      << " for ByteTrack Stage-2 association.\n";
         }
-    } else {
-        det_cfg.backend = "AUTO";
-        det_cfg.use_cuda = true;
+        det_cfg.confidence_threshold = std::min(det_cfg.confidence_threshold, byte_cfg.low_thresh);
+        det_cfg.score_threshold = std::min(det_cfg.score_threshold, byte_cfg.low_thresh);
     }
 
-    det_cfg.input_width = config["image_configs"]["image_width"].as<int>();
-    det_cfg.input_height = config["image_configs"]["image_height"].as<int>();
-    det_cfg.score_threshold = config["pipeline_configs"]["score_threshold"].as<float>();
-    det_cfg.nms_threshold = config["pipeline_configs"]["nms_threshold"].as<float>();
-    det_cfg.confidence_threshold = config["pipeline_configs"]["confidence_threshold"].as<float>();
+    TrackerConfig iou_cfg;
+    iou_cfg.iou_threshold = byte_cfg.match_thresh;
+    iou_cfg.max_lost_frames = byte_cfg.track_buffer;
+    iou_cfg.max_coast_frames = byte_cfg.max_coast_frames;
 
     Detector detector(det_cfg);
-    Tracker tracker;
+    ByteTracker byte_tracker(byte_cfg);
+    Tracker iou_tracker(iou_cfg);
 
-    // 2. Initialize Zone Monitor
+    // 3. Initialize Zone Monitor
     ZoneConfig zone_cfg;
-    zone_cfg.min_dwell_time_seconds = config["zone_configs"]["min_dwell_time_seconds"].as<float>();
-    if (config["zone_configs"]["grace_period_seconds"]) {
-        zone_cfg.grace_period_seconds = config["zone_configs"]["grace_period_seconds"].as<float>();
-    }
-    if (config["zone_configs"]["polygon"]) {
-        for (const auto &pt : config["zone_configs"]["polygon"]) {
-            zone_cfg.polygon_points.emplace_back(pt[0].as<int>(), pt[1].as<int>());
+    const YAML::Node zcfg = config["zone_configs"];
+    zone_cfg.min_dwell_time_seconds = yaml_get<float>(zcfg, "min_dwell_time_seconds", 3.0f);
+    zone_cfg.grace_period_seconds = yaml_get<float>(zcfg, "grace_period_seconds", 0.75f);
+    if (zcfg && zcfg.IsMap() && zcfg["polygon"] && zcfg["polygon"].IsSequence()) {
+        for (const auto &pt : zcfg["polygon"]) {
+            if (pt.IsSequence() && pt.size() >= 2) {
+                zone_cfg.polygon_points.emplace_back(pt[0].as<int>(), pt[1].as<int>());
+            }
         }
     }
     ZoneMonitor zone_monitor(zone_cfg);
 
-    // 3. Setup Scaled GUI Window (or Headless Mode for Docker / Servers)
+    // 4. Setup Scaled GUI Window (or Headless Mode for Docker / Servers)
     const std::string window_name = "EdgeStream Core Engine";
-    bool is_headless = (std::getenv("DISPLAY") == nullptr);
-    if (config["pipeline_configs"] && config["pipeline_configs"]["headless"]) {
-        is_headless = is_headless || config["pipeline_configs"]["headless"].as<bool>();
-    }
+    bool is_headless = (std::getenv("DISPLAY") == nullptr) || yaml_get<bool>(pipe_cfg, "headless", false);
     if (!is_headless) {
         cv::namedWindow(window_name, cv::WINDOW_NORMAL);
         cv::resizeWindow(window_name, 1280, 720);
@@ -102,11 +161,12 @@ void consumer(RingBuffer<cv::Mat> &rb, Database &db, const YAML::Node &config) {
         std::cout << "[INFO] Headless mode active (GUI display rendering disabled).\n";
     }
 
-    cv::Mat frame;
+    FramePacket pkt;
     int displayed_frames = 0;
     auto last_time = std::chrono::high_resolution_clock::now();
 
-    while (rb.pop(frame)) {
+    while (rb.pop(pkt)) {
+        cv::Mat &frame = pkt.frame;
         if (frame.empty()) continue;
         displayed_frames++;
 
@@ -120,10 +180,10 @@ void consumer(RingBuffer<cv::Mat> &rb, Database &db, const YAML::Node &config) {
             fps = std::min(1.0f / elapsed_sec, 120.0f); // Clamp realistic frame rate
         }
 
-        // Pipeline: Detect -> Track -> Zone Compliance
+        // Pipeline: Detect -> Track -> Zone Compliance (using stream timestamp)
         auto detections = detector.detect(frame);
-        auto tracks = tracker.update(detections);
-        auto alerts = zone_monitor.update(tracks);
+        auto tracks = use_bytetrack ? byte_tracker.update(detections) : iou_tracker.update(detections);
+        auto alerts = zone_monitor.update(tracks, pkt.stream_time_sec);
 
         // Telemetry logging into SQLite
         int current_queue_size = rb.get_size();
@@ -209,12 +269,14 @@ int main(int argc, char *argv[]) {
     }
 
     try {
-        YAML::Node config = YAML::LoadFile("config.yaml");
-
-        bool realtime_pacing = false; // Default to uncapped if not set in config
-        if (config["pipeline_configs"] && config["pipeline_configs"]["realtime_pacing"]) {
-            realtime_pacing = config["pipeline_configs"]["realtime_pacing"].as<bool>();
+        YAML::Node config;
+        if (std::filesystem::exists("config.yaml")) {
+            config = YAML::LoadFile("config.yaml");
+        } else {
+            std::cerr << "[WARN] config.yaml not found; using built-in default configuration.\n";
         }
+
+        bool realtime_pacing = yaml_get<bool>(config["pipeline_configs"], "realtime_pacing", false);
         if (has_pacing_override) {
             realtime_pacing = realtime_pacing_override;
         }
@@ -229,17 +291,18 @@ int main(int argc, char *argv[]) {
                                       : "Uncapped Benchmark Mode (Full GPU Saturation)")
                   << "\n";
 
-        std::string db_path = (config["database"] && config["database"]["path"])
-                                  ? config["database"]["path"].as<std::string>()
-                                  : "database/EdgeStream_data.db";
+        std::string db_path = yaml_get<std::string>(config["database"], "path", "database/EdgeStream_data.db");
 
         // Read buffer parameters dynamically from config.yaml at runtime
-        size_t capacity = (config["buffer_configs"] && config["buffer_configs"]["capacity"])
-                              ? config["buffer_configs"]["capacity"].as<size_t>() : 50;
-        int num_producers = (config["buffer_configs"] && config["buffer_configs"]["num_producers"])
-                                ? config["buffer_configs"]["num_producers"].as<int>() : 1;
+        size_t capacity = yaml_get<size_t>(config["buffer_configs"], "capacity", 50);
+        int num_producers = yaml_get<int>(config["buffer_configs"], "num_producers", 1);
+        if (num_producers != 1) {
+            std::cerr << "[WARN] buffer_configs.num_producers is set to " << num_producers
+                      << ", but single-source mode spawns 1 producer; clamping to 1 to prevent consumer deadlock.\n";
+            num_producers = 1;
+        }
 
-        RingBuffer<cv::Mat> rb(capacity, num_producers);
+        RingBuffer<FramePacket> rb(capacity, num_producers);
 
         auto start_time = std::chrono::high_resolution_clock::now();
         {
