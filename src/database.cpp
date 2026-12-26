@@ -1,11 +1,14 @@
 #include "../include/database.hpp"
-#include <syncstream>
 #include <chrono>
-#include <iostream>
 #include <iomanip>
-#include <string>
+#include <iostream>
+#include <syncstream>
 
-int telemetry_callback(void *data, int argc, char **argv, char **column_name) {
+namespace {
+
+constexpr size_t kBatchSize = 30;
+
+int telemetry_callback(void * /*data*/, int argc, char **argv, char **column_name) {
     long long min_ts = 0, max_ts = 0;
     int max_q = 0, dropped = 0;
     double avg_q = 0.0, max_fps = 0.0, avg_fps = 0.0;
@@ -46,49 +49,135 @@ int telemetry_callback(void *data, int argc, char **argv, char **column_name) {
     return 0;
 }
 
-/*
-* functions to implement -
-*     1. constructor
-*     2. create table (if not exists)
-*     3. insert into table
-*     4. display from table
-*     5. destructor
-*/
+} // namespace
 
-/*
- * return values -
- * 0 - successful
- * 1 - failure
- */
+Database::Database(const std::string &db_name) : db_name_(db_name) {
+    int rc = sqlite3_open(db_name_.c_str(), &db);
+    if (rc != SQLITE_OK) {
+        std::osyncstream(std::cerr) << "[ERROR] Failed to open database '" << db_name_ << "': "
+                                    << (db ? sqlite3_errmsg(db) : "out of memory") << "\n";
+        if (db) {
+            sqlite3_close(db);
+            db = nullptr;
+        }
+        return;
+    }
 
-Database::Database(const std::string &db_name) {
-    exit = sqlite3_open(db_name.c_str(), &db);
-    if (exit != SQLITE_OK) {
-        std::osyncstream(std::cout) << "Failed to open database: " << db << ": " << sqlite3_errmsg(db) << "\n";
-    } else {
-        create_table();
+    configure_pragmas();
+    if (create_table() == 0) {
+        prepare_statements();
+    }
+    writer_thread_ = std::thread(&Database::writer_loop, this);
+}
+
+void Database::configure_pragmas() {
+    if (!db) return;
+    char *err_msg = nullptr;
+    if (sqlite3_exec(db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;", nullptr, nullptr, &err_msg) != SQLITE_OK) {
+        std::osyncstream(std::cerr) << "[WARN] Database pragma warning: " << (err_msg ? err_msg : "") << "\n";
+        sqlite3_free(err_msg);
     }
 }
 
-
 int Database::create_table() {
-    query = "CREATE TABLE IF NOT EXISTS telemetry ("
-            "ID INTEGER PRIMARY KEY AUTOINCREMENT,"
-            "FRAME_NO INTEGER NOT NULL,"
-            "TIME_STAMP_MS INTEGER NOT NULL,"
-            "QUEUE_SIZE INTEGER NOT NULL,"
-            "FPS REAL,"
-            "DROPPED_FRAMES INTEGER NOT NULL DEFAULT 0);";
+    if (!db) return 1;
+    const char *sql =
+        "CREATE TABLE IF NOT EXISTS telemetry ("
+        "ID INTEGER PRIMARY KEY AUTOINCREMENT,"
+        "FRAME_NO INTEGER NOT NULL,"
+        "TIME_STAMP_MS INTEGER NOT NULL,"
+        "QUEUE_SIZE INTEGER NOT NULL,"
+        "FPS REAL,"
+        "DROPPED_FRAMES INTEGER NOT NULL DEFAULT 0);";
 
-    err_msg = nullptr, exit = -1;
-    exit = sqlite3_exec(db, query.c_str(), nullptr, nullptr, &err_msg);
-
-    if (exit != SQLITE_OK) {
-        std::osyncstream(std::cerr) << "Database error (create_table): " << err_msg << "\n";
+    char *err_msg = nullptr;
+    int rc = sqlite3_exec(db, sql, nullptr, nullptr, &err_msg);
+    if (rc != SQLITE_OK) {
+        std::osyncstream(std::cerr) << "[ERROR] Database error (create_table): " << (err_msg ? err_msg : "") << "\n";
         sqlite3_free(err_msg);
         return 1;
     }
     return 0;
+}
+
+void Database::prepare_statements() {
+    if (!db) return;
+    const char *insert_sql =
+        "INSERT INTO telemetry (FRAME_NO, TIME_STAMP_MS, QUEUE_SIZE, FPS, DROPPED_FRAMES) "
+        "VALUES (?1, ?2, ?3, ?4, ?5);";
+
+    if (sqlite3_prepare_v2(db, insert_sql, -1, &insert_stmt_, nullptr) != SQLITE_OK) {
+        std::osyncstream(std::cerr) << "[ERROR] Database error (prepare_statements): "
+                                    << sqlite3_errmsg(db) << "\n";
+        insert_stmt_ = nullptr;
+    }
+}
+
+void Database::write_batch(std::deque<TelemetryRecord> &batch) {
+    if (!db || !insert_stmt_ || batch.empty()) return;
+
+    char *err_msg = nullptr;
+    if (sqlite3_exec(db, "BEGIN IMMEDIATE TRANSACTION;", nullptr, nullptr, &err_msg) != SQLITE_OK) {
+        std::osyncstream(std::cerr) << "[ERROR] Database error (begin transaction): "
+                                    << (err_msg ? err_msg : "") << "\n";
+        sqlite3_free(err_msg);
+        return;
+    }
+
+    for (const auto &rec : batch) {
+        sqlite3_reset(insert_stmt_);
+        sqlite3_clear_bindings(insert_stmt_);
+        sqlite3_bind_int(insert_stmt_, 1, rec.frame_no);
+        sqlite3_bind_int64(insert_stmt_, 2, rec.timestamp_ms);
+        sqlite3_bind_int(insert_stmt_, 3, rec.queue_size);
+        sqlite3_bind_double(insert_stmt_, 4, static_cast<double>(rec.fps));
+        sqlite3_bind_int(insert_stmt_, 5, rec.dropped_frames);
+
+        if (sqlite3_step(insert_stmt_) != SQLITE_DONE) {
+            std::osyncstream(std::cerr) << "[ERROR] Database error (step insert): "
+                                        << sqlite3_errmsg(db) << "\n";
+        }
+    }
+
+    if (sqlite3_exec(db, "COMMIT;", nullptr, nullptr, &err_msg) != SQLITE_OK) {
+        std::osyncstream(std::cerr) << "[ERROR] Database error (commit): "
+                                    << (err_msg ? err_msg : "") << "\n";
+        sqlite3_free(err_msg);
+    }
+}
+
+void Database::writer_loop() {
+    while (true) {
+        std::deque<TelemetryRecord> batch;
+        {
+            std::unique_lock<std::mutex> lock(queue_mutex_);
+            queue_cv_.wait(lock, [this] {
+                return !queue_.empty() || stop_requested_;
+            });
+
+            if (queue_.empty() && stop_requested_) {
+                flushing_active_ = false;
+                flush_cv_.notify_all();
+                break;
+            }
+
+            flushing_active_ = true;
+            while (!queue_.empty() && batch.size() < kBatchSize) {
+                batch.push_back(queue_.front());
+                queue_.pop_front();
+            }
+        }
+
+        write_batch(batch);
+
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            flushing_active_ = false;
+            if (queue_.empty()) {
+                flush_cv_.notify_all();
+            }
+        }
+    }
 }
 
 int Database::log_frame(int frame_no, int queue_size, float fps, int dropped_frames) {
@@ -98,31 +187,34 @@ int Database::log_frame(int frame_no, int queue_size, float fps, int dropped_fra
 }
 
 int Database::insert_telemetry(int frame_no, long long timestamp_ms, int queue_size, float fps, int dropped_frames) {
-    query = "INSERT INTO telemetry (FRAME_NO, TIME_STAMP_MS, QUEUE_SIZE, FPS, DROPPED_FRAMES) VALUES ("
-    + std::to_string(frame_no) + ", "
-    + std::to_string(timestamp_ms) + ", "
-    + std::to_string(queue_size) + ", "
-    + std::to_string(fps) + ", "
-    + std::to_string(dropped_frames) + ");";
-
-    err_msg = nullptr, exit = -1;
-    exit = sqlite3_exec(db, query.c_str(), nullptr, nullptr, &err_msg);
-
-    if (exit != SQLITE_OK) {
-        std::osyncstream(std::cerr) << "Database error (create_table): " << err_msg << "\n";
-        sqlite3_free(err_msg);
-        return 1;
+    if (!db || !insert_stmt_) return 1;
+    {
+        std::lock_guard<std::mutex> lock(queue_mutex_);
+        if (stop_requested_) return 1;
+        queue_.push_back(TelemetryRecord{frame_no, timestamp_ms, queue_size, fps, dropped_frames});
     }
+    queue_cv_.notify_one();
     return 0;
 }
 
-int Database::display_telemetry() {
-    query = "SELECT * FROM telemetry;";
-    err_msg = nullptr, exit = -1;
-    exit = sqlite3_exec(db, query.c_str(), telemetry_callback, nullptr, &err_msg);
+void Database::flush() {
+    if (!writer_thread_.joinable()) return;
+    std::unique_lock<std::mutex> lock(queue_mutex_);
+    flush_cv_.wait(lock, [this] {
+        return queue_.empty() && !flushing_active_;
+    });
+}
 
-    if (exit != SQLITE_OK) {
-        std::osyncstream(std::cerr) << "Database error (create_table): " << err_msg << "\n";
+int Database::display_telemetry() {
+    if (!db) return 1;
+    flush();
+
+    const char *sql = "SELECT * FROM telemetry;";
+    char *err_msg = nullptr;
+    int rc = sqlite3_exec(db, sql, telemetry_callback, nullptr, &err_msg);
+    if (rc != SQLITE_OK) {
+        std::osyncstream(std::cerr) << "[ERROR] Database error (display_telemetry): "
+                                    << (err_msg ? err_msg : "") << "\n";
         sqlite3_free(err_msg);
         return 1;
     }
@@ -130,20 +222,24 @@ int Database::display_telemetry() {
 }
 
 int Database::display_telemetry_metrics() {
-    query = "SELECT "
-            "MIN(TIME_STAMP_MS) AS min_time_stamp_ms, "  // min, max time_stamp
-            "MAX(TIME_STAMP_MS) AS max_time_stamp_ms, "
-            "MAX(QUEUE_SIZE) AS max_queue_size, "        // max, avg queue_size
-            "AVG(QUEUE_SIZE) AS avg_queue_size, "
-            "MAX(FPS) AS max_fps, "                      // max, avg fps
-            "AVG(FPS) AS avg_fps, "
-            "MAX(DROPPED_FRAMES) AS total_dropped_frames "
-            "FROM telemetry";
-    err_msg = nullptr, exit = -1;
-    exit = sqlite3_exec(db, query.c_str(), telemetry_callback, nullptr, &err_msg);
+    if (!db) return 1;
+    flush();
 
-    if (exit != SQLITE_OK) {
-        std::osyncstream(std::cerr) << "Database error (display_telemetry metrics): " << err_msg << "\n";
+    const char *sql =
+        "SELECT "
+        "MIN(TIME_STAMP_MS) AS min_time_stamp_ms, "
+        "MAX(TIME_STAMP_MS) AS max_time_stamp_ms, "
+        "MAX(QUEUE_SIZE) AS max_queue_size, "
+        "AVG(QUEUE_SIZE) AS avg_queue_size, "
+        "MAX(FPS) AS max_fps, "
+        "AVG(FPS) AS avg_fps, "
+        "MAX(DROPPED_FRAMES) AS total_dropped_frames "
+        "FROM telemetry";
+    char *err_msg = nullptr;
+    int rc = sqlite3_exec(db, sql, telemetry_callback, nullptr, &err_msg);
+    if (rc != SQLITE_OK) {
+        std::osyncstream(std::cerr) << "[ERROR] Database error (display_telemetry_metrics): "
+                                    << (err_msg ? err_msg : "") << "\n";
         sqlite3_free(err_msg);
         return 1;
     }
@@ -151,6 +247,18 @@ int Database::display_telemetry_metrics() {
 }
 
 Database::~Database() {
+    if (writer_thread_.joinable()) {
+        {
+            std::lock_guard<std::mutex> lock(queue_mutex_);
+            stop_requested_ = true;
+        }
+        queue_cv_.notify_all();
+        writer_thread_.join();
+    }
+    if (insert_stmt_) {
+        sqlite3_finalize(insert_stmt_);
+        insert_stmt_ = nullptr;
+    }
     if (db) {
         sqlite3_close(db);
         db = nullptr;

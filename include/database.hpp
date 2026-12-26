@@ -1,43 +1,62 @@
 #ifndef DATABASE_HPP
 #define DATABASE_HPP
 
-#include <iostream>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
 #include <sqlite3.h>
 #include <string>
+#include <thread>
+
+struct TelemetryRecord {
+    int frame_no{0};
+    long long timestamp_ms{0};
+    int queue_size{0};
+    float fps{0.0f};
+    int dropped_frames{0};
+};
 
 class Database {
 private:
     sqlite3 *db = nullptr;
-    std::string db_name;
-    int exit;
-    char *err_msg;
-    std::string query;
+    sqlite3_stmt *insert_stmt_ = nullptr;
+    std::string db_name_;
+
+    std::deque<TelemetryRecord> queue_;
+    std::mutex queue_mutex_;
+    std::condition_variable queue_cv_;
+    std::condition_variable flush_cv_;
+    bool stop_requested_{false};
+    bool flushing_active_{false};
+    std::thread writer_thread_;
 
     int create_table();
+    void configure_pragmas();
+    void prepare_statements();
+    void writer_loop();
+    void write_batch(std::deque<TelemetryRecord> &batch);
 
 public:
-  /*
-   * functions to implement -
-   *     1. constructor
-   *     2. create table (if not exists)
-   *     3. insert into table
-   *     4. display from table
-   *     5. destructor
-   */
-
     explicit Database(const std::string &db_name = "database/EdgeStream_data.db");
+    ~Database();
 
-    // Automatically captures current system timestamp in ms to keep main/consumer clean
+    Database(const Database &) = delete;
+    Database &operator=(const Database &) = delete;
+    Database(Database &&) = delete;
+    Database &operator=(Database &&) = delete;
+
+    // Enqueues telemetry asynchronously (non-blocking for the consumer thread)
     int log_frame(int frame_no, int queue_size, float fps, int dropped_frames = 0);
 
     int insert_telemetry(int frame_no, long long timestamp_ms, int queue_size,
-                        float fps, int dropped_frames = 0);
+                         float fps, int dropped_frames = 0);
+
+    // Blocks until all queued telemetry records are committed to SQLite
+    void flush();
 
     int display_telemetry();
 
     int display_telemetry_metrics();
-
-    ~Database();
 };
 
 #endif
