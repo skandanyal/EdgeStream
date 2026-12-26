@@ -37,10 +37,12 @@ public:
     bool pop(T &val) {
         std::unique_lock<std::mutex> lock(mt);
 
-        cv.wait(lock, [this] { return count_ > 0 || active_producers == 0 || stopped_.load(); });
+        cv.wait(lock, [this] {
+            return count_ > 0 || active_producers == 0 || stopped_.load();
+        });
 
         if (count_ == 0)
-          return false;
+            return false;
 
         val = std::move(buffer_[head_]);
         head_ = (head_ + 1) % capacity_;
@@ -61,7 +63,9 @@ public:
             count_--;
             dropped_frames_.fetch_add(1, std::memory_order_relaxed);
         } else {
-            cv.wait(lock, [this] { return count_ < capacity_ || stopped_.load(); });
+            cv.wait(lock, [this] {
+                return count_ < capacity_ || stopped_.load();
+            });
         }
 
         if (stopped_.load()) return false;
@@ -88,7 +92,7 @@ public:
         cv.notify_all();
     }
 
-    bool is_stopped() const {
+    [[nodiscard]] bool is_stopped() const {
         return stopped_.load();
     }
 
@@ -97,7 +101,7 @@ public:
         return count_;
     }
 
-    size_t get_capacity() const {
+    [[nodiscard]] size_t get_capacity() const {
         return capacity_;
     }
 

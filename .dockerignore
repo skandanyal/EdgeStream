@@ -7,4 +7,6 @@ database/*.db
 *.o
 *.a
 *.pt
+*.onnx
+*.engine
 !onnxruntime/**

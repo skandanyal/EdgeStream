@@ -4,5 +4,10 @@ database/
 .idea/
 instructions.md
 onnxruntime/
+tensorrt/
 output.jpg
 *.pt
+*.engine
+*.onnx
+datasets/
+trial.cpp
