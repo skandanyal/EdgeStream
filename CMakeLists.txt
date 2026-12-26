@@ -121,6 +121,8 @@ enable_testing()
 set(CORE_SOURCES
     src/database.cpp
     src/detector.cpp
+    src/kalmanFilter.cpp
+    src/byteTracker.cpp
     src/tracker.cpp
     src/zoneMonitor.cpp
 )
