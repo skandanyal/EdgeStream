@@ -45,6 +45,8 @@
 #include "../include/ringBuffer.hpp"
 #include "../include/database.hpp"
 #include "../include/detector.hpp"
+#include "../include/kalmanFilter.hpp"
+#include "../include/byteTracker.hpp"
 #include "../include/tracker.hpp"
 #include "../include/zoneMonitor.hpp"
 
@@ -517,6 +519,93 @@ TEST(TrackerTest, PurgesLostTracksAfterMaxLostFrames) {
     EXPECT_NE(new_tracks[0].track_id, tracks[0].track_id) << "Dead track must be purged, spawning a new ID.";
 }
 
+/**
+ * @test TrackerTest.RespectsCustomTrackerConfigParameters
+ * @brief Verifies that custom TrackerConfig thresholds govern matching, coasting, and purging.
+ *
+ * Configures a Tracker with iou_threshold=0.60f, max_coast_frames=1, and max_lost_frames=2.
+ * Confirms that a shifted detection with IoU ~0.45 (< 0.60f) fails to match and spawns a new
+ * track ID, and that a missed track coasts for exactly 1 frame before hiding on frame 2 and
+ * purging after exceeding max_lost_frames=2.
+ */
+TEST(TrackerTest, RespectsCustomTrackerConfigParameters) {
+    TrackerConfig cfg;
+    cfg.iou_threshold = 0.60f;
+    cfg.max_coast_frames = 1;
+    cfg.max_lost_frames = 2;
+
+    // 1. Verify custom iou_threshold=0.60f rejects IoU ~0.45
+    Tracker iou_tracker(cfg);
+    auto f1 = iou_tracker.update({{15, "cat", 0.90f, cv::Rect(100, 100, 100, 100)}});
+    ASSERT_EQ(f1.size(), 1u);
+    const int original_id = f1[0].track_id;
+
+    // Shift by 38px in X -> intersection 62x100=6200, union 13800, IoU ~0.449 (< 0.60f)
+    auto f2 = iou_tracker.update({{15, "cat", 0.90f, cv::Rect(138, 100, 100, 100)}});
+    ASSERT_EQ(f2.size(), 2u);
+    EXPECT_EQ(f2[0].track_id, original_id);
+    EXPECT_EQ(f2[0].lost_frames, 1);
+    EXPECT_NE(f2[1].track_id, original_id) << "IoU ~0.45 below 0.60f must spawn a new track ID.";
+    EXPECT_EQ(f2[1].lost_frames, 0);
+
+    // 2. Verify max_coast_frames=1 and max_lost_frames=2
+    Tracker lifecycle_tracker(cfg);
+    auto lf1 = lifecycle_tracker.update({{15, "cat", 0.90f, cv::Rect(100, 100, 100, 100)}});
+    ASSERT_EQ(lf1.size(), 1u);
+    const int tracked_id = lf1[0].track_id;
+
+    // Lost frame 1: lost_frames=1 <= max_coast_frames(1) -> still output while coasting
+    auto miss1 = lifecycle_tracker.update({});
+    ASSERT_EQ(miss1.size(), 1u);
+    EXPECT_EQ(miss1[0].track_id, tracked_id);
+    EXPECT_EQ(miss1[0].lost_frames, 1);
+
+    // Lost frame 2: lost_frames=2 > max_coast_frames(1) -> hidden from output, but still alive
+    auto miss2 = lifecycle_tracker.update({});
+    EXPECT_TRUE(miss2.empty());
+
+    // Lost frame 3: lost_frames=3 > max_lost_frames(2) -> purged from internal state
+    auto miss3 = lifecycle_tracker.update({});
+    EXPECT_TRUE(miss3.empty());
+
+    // Re-introducing the exact same box must spawn a new track ID because the old track was purged
+    auto reappeared = lifecycle_tracker.update({{15, "cat", 0.90f, cv::Rect(100, 100, 100, 100)}});
+    ASSERT_EQ(reappeared.size(), 1u);
+    EXPECT_NE(reappeared[0].track_id, tracked_id) << "Track must be purged after exceeding max_lost_frames=2.";
+}
+
+/**
+ * @test TrackerTest.ResetsTrackStateAndIdsCleanly
+ * @brief Verifies that Tracker::reset() clears active tracks and resets next_track_id_ to 1.
+ *
+ * Registers two tracks (receiving IDs 1 and 2), invokes reset(), confirms an empty update
+ * yields no coasting tracks, and verifies the next registered detection receives track_id == 1.
+ */
+TEST(TrackerTest, ResetsTrackStateAndIdsCleanly) {
+    Tracker tracker;
+
+    auto initial_tracks = tracker.update({
+        {15, "cat", 0.90f, cv::Rect(50, 50, 60, 60)},
+        {2, "car", 0.92f, cv::Rect(300, 300, 80, 60)}
+    });
+    ASSERT_EQ(initial_tracks.size(), 2u);
+    EXPECT_EQ(initial_tracks[0].track_id, 1);
+    EXPECT_EQ(initial_tracks[1].track_id, 2);
+
+    tracker.reset();
+
+    // Active tracks must be cleared (no coasting tracks remain)
+    auto empty_after_reset = tracker.update({});
+    EXPECT_TRUE(empty_after_reset.empty());
+
+    // Next track ID must restart at 1
+    auto post_reset_tracks = tracker.update({
+        {15, "cat", 0.90f, cv::Rect(50, 50, 60, 60)}
+    });
+    ASSERT_EQ(post_reset_tracks.size(), 1u);
+    EXPECT_EQ(post_reset_tracks[0].track_id, 1) << "next_track_id_ must reset back to 1 after reset().";
+}
+
 // =========================================================================
 // 5. Polygon Zone Compliance & Loitering Tests
 // =========================================================================
@@ -607,6 +696,100 @@ TEST(ZoneMonitorTest, PreservesDwellTimeAcrossBriefOcclusionGraceWindow) {
     EXPECT_GE(a2[0].dwell_time_seconds, 0.14f);
 }
 
+/**
+ * @test ZoneMonitorTest.UsesExplicitStreamTimestampIndependentOfWallClock
+ * @brief Verifies that stream-time dwell calculation uses explicit timestamps rather than wall-clock time.
+ *
+ * Configures a 200x200 polygon with a 3.0s minimum dwell threshold and invokes
+ * monitor.update({trk}, stream_time_seconds) at t=0.0s, t=1.5s, and t=3.1s without
+ * any wall-clock sleep. Asserts that dwell_time_seconds tracks the explicit stream
+ * timestamps (~0.0f, ~1.5f unflagged, and ~3.1f flagged).
+ */
+TEST(ZoneMonitorTest, UsesExplicitStreamTimestampIndependentOfWallClock) {
+    ZoneConfig cfg;
+    cfg.min_dwell_time_seconds = 3.0f;
+    cfg.polygon_points = {
+        cv::Point(0, 0),
+        cv::Point(200, 0),
+        cv::Point(200, 200),
+        cv::Point(0, 200)
+    };
+    ZoneMonitor monitor(cfg);
+
+    TrackedObject trk{1, 15, "cat", 0.9f, cv::Rect(50, 50, 40, 40), 0};
+
+    auto a0 = monitor.update({trk}, 0.0);
+    ASSERT_EQ(a0.size(), 1u);
+    EXPECT_EQ(a0[0].track_id, 1);
+    EXPECT_NEAR(a0[0].dwell_time_seconds, 0.0f, 1e-4f);
+    EXPECT_FALSE(a0[0].is_flagged);
+
+    auto a1 = monitor.update({trk}, 1.5);
+    ASSERT_EQ(a1.size(), 1u);
+    EXPECT_EQ(a1[0].track_id, 1);
+    EXPECT_NEAR(a1[0].dwell_time_seconds, 1.5f, 1e-4f);
+    EXPECT_FALSE(a1[0].is_flagged);
+
+    auto a2 = monitor.update({trk}, 3.1);
+    ASSERT_EQ(a2.size(), 1u);
+    EXPECT_EQ(a2[0].track_id, 1);
+    EXPECT_NEAR(a2[0].dwell_time_seconds, 3.1f, 1e-4f);
+    EXPECT_TRUE(a2[0].is_flagged);
+}
+
+/**
+ * @test ZoneMonitorTest.StreamTimeGraceWindowPreservesAndExpiresDwell
+ * @brief Verifies stream-time grace-window preservation on brief absence and purge on expiry.
+ *
+ * Enters the zone at t=10.0s, disappears at t=10.5s, and reappears at t=11.1s (within
+ * the 0.75s grace period), asserting cumulative dwell time is preserved at ~1.1s.
+ * Then disappears at t=11.2s, remains absent at t=12.1s (exceeding the 0.75s grace
+ * period so the entry is purged), and reappears at t=12.2s, asserting dwell resets to 0.0f.
+ */
+TEST(ZoneMonitorTest, StreamTimeGraceWindowPreservesAndExpiresDwell) {
+    ZoneConfig cfg;
+    cfg.min_dwell_time_seconds = 3.0f;
+    cfg.grace_period_seconds = 0.75f;
+    cfg.polygon_points = {
+        cv::Point(0, 0),
+        cv::Point(200, 0),
+        cv::Point(200, 200),
+        cv::Point(0, 200)
+    };
+    ZoneMonitor monitor(cfg);
+
+    TrackedObject trk{1, 15, "cat", 0.9f, cv::Rect(50, 50, 40, 40), 0};
+
+    // Enter at t = 10.0
+    auto a0 = monitor.update({trk}, 10.0);
+    ASSERT_EQ(a0.size(), 1u);
+    EXPECT_NEAR(a0[0].dwell_time_seconds, 0.0f, 1e-4f);
+
+    // Disappear at t = 10.5 (within 0.75s grace period)
+    auto a1 = monitor.update({}, 10.5);
+    EXPECT_TRUE(a1.empty());
+
+    // Reappear at t = 11.1 (absent 0.6s < 0.75s -> dwell preserved at ~1.1s)
+    auto a2 = monitor.update({trk}, 11.1);
+    ASSERT_EQ(a2.size(), 1u);
+    EXPECT_NEAR(a2[0].dwell_time_seconds, 1.1f, 1e-4f);
+    EXPECT_FALSE(a2[0].is_flagged);
+
+    // Disappear at t = 11.2
+    auto a3 = monitor.update({}, 11.2);
+    EXPECT_TRUE(a3.empty());
+
+    // Stay absent until t = 12.1 (absent >= 0.75s -> entry purged)
+    auto a4 = monitor.update({}, 12.1);
+    EXPECT_TRUE(a4.empty());
+
+    // Reappear at t = 12.2 (dwell resets to 0.0f)
+    auto a5 = monitor.update({trk}, 12.2);
+    ASSERT_EQ(a5.size(), 1u);
+    EXPECT_NEAR(a5[0].dwell_time_seconds, 0.0f, 1e-4f);
+    EXPECT_FALSE(a5[0].is_flagged);
+}
+
 // =========================================================================
 // 6. Database Telemetry Tests (SQLite Telemetry Logging & Aggregations)
 // =========================================================================
@@ -672,4 +855,290 @@ TEST_F(DatabaseTest, AggregateMetricsCalculationRunsCleanly) {
 
     int rc = db.display_telemetry_metrics();
     EXPECT_EQ(rc, 0);
+}
+
+/**
+ * @test DatabaseTest.AsyncBatchFlushPersistsAllRows
+ * @brief Verifies that enqueuing more than kBatchSize records and calling flush() commits all rows.
+ *
+ * Enqueues 75 telemetry rows (exceeding kBatchSize = 30) via insert_telemetry() and log_frame(),
+ * invokes db.flush() to synchronize with the background writer thread, and queries the underlying
+ * SQLite database directly via sqlite3_open to assert that all 75 rows were persisted.
+ */
+TEST_F(DatabaseTest, AsyncBatchFlushPersistsAllRows) {
+    constexpr int kTotalRows = 75;
+    Database db(test_db_name);
+
+    long long base_ts = 1730000000000;
+    for (int i = 1; i <= kTotalRows; ++i) {
+        if (i % 2 == 0) {
+            EXPECT_EQ(db.log_frame(i, i % 10, 30.0f, i / 10), 0);
+        } else {
+            EXPECT_EQ(db.insert_telemetry(i, base_ts + i * 33, i % 10, 29.97f, i / 10), 0);
+        }
+    }
+
+    db.flush();
+
+    sqlite3 *raw_db = nullptr;
+    ASSERT_EQ(sqlite3_open(test_db_name.c_str(), &raw_db), SQLITE_OK);
+    sqlite3_stmt *stmt = nullptr;
+    int prep_rc = sqlite3_prepare_v2(raw_db, "SELECT COUNT(*) FROM telemetry;", -1, &stmt, nullptr);
+    ASSERT_EQ(prep_rc, SQLITE_OK) << sqlite3_errmsg(raw_db);
+
+    int step_rc = sqlite3_step(stmt);
+    ASSERT_EQ(step_rc, SQLITE_ROW);
+    int row_count = sqlite3_column_int(stmt, 0);
+
+    sqlite3_finalize(stmt);
+    sqlite3_close(raw_db);
+
+    EXPECT_EQ(row_count, kTotalRows);
+}
+
+/**
+ * @test DatabaseTest.ConcurrentLoggersAreThreadSafe
+ * @brief Validates thread-safe concurrent telemetry logging across multiple producer threads.
+ *
+ * Spawns 2 threads each logging 50 frames concurrently into a shared Database instance,
+ * invokes display_telemetry_metrics() (which flushes pending records and runs aggregate SQL),
+ * and verifies via sqlite3_open that all 100 rows are committed with zero errors.
+ */
+TEST_F(DatabaseTest, ConcurrentLoggersAreThreadSafe) {
+    constexpr int kThreads = 2;
+    constexpr int kFramesPerThread = 50;
+    Database db(test_db_name);
+
+    std::atomic<int> error_count{0};
+    auto worker = [&](int thread_id) {
+        for (int i = 1; i <= kFramesPerThread; ++i) {
+            int frame_no = thread_id * kFramesPerThread + i;
+            if (db.log_frame(frame_no, i % 8, 30.0f, 0) != 0) {
+                error_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    };
+
+    std::thread t1(worker, 0);
+    std::thread t2(worker, 1);
+    t1.join();
+    t2.join();
+
+    EXPECT_EQ(error_count.load(), 0);
+    EXPECT_EQ(db.display_telemetry_metrics(), 0);
+
+    sqlite3 *raw_db = nullptr;
+    ASSERT_EQ(sqlite3_open(test_db_name.c_str(), &raw_db), SQLITE_OK);
+    sqlite3_stmt *stmt = nullptr;
+    int prep_rc = sqlite3_prepare_v2(raw_db, "SELECT COUNT(*) FROM telemetry;", -1, &stmt, nullptr);
+    ASSERT_EQ(prep_rc, SQLITE_OK) << sqlite3_errmsg(raw_db);
+
+    int step_rc = sqlite3_step(stmt);
+    ASSERT_EQ(step_rc, SQLITE_ROW);
+    int row_count = sqlite3_column_int(stmt, 0);
+
+    sqlite3_finalize(stmt);
+    sqlite3_close(raw_db);
+
+    EXPECT_EQ(row_count, kThreads * kFramesPerThread);
+}
+
+/**
+ * @test DatabaseTest.DestructorFlushesPendingRecordsWithoutLoss
+ * @brief Asserts that ~Database() drains and commits all queued records before closing SQLite.
+ *
+ * Enqueues 40 telemetry records inside a nested scope without calling flush(), allowing
+ * the Database destructor to execute on scope exit. Reopens the SQLite file directly and
+ * verifies that all 40 records were flushed and committed without data loss.
+ */
+TEST_F(DatabaseTest, DestructorFlushesPendingRecordsWithoutLoss) {
+    constexpr int kPendingRows = 40;
+    {
+        Database db(test_db_name);
+        for (int i = 1; i <= kPendingRows; ++i) {
+            EXPECT_EQ(db.log_frame(i, i % 5, 29.5f, 0), 0);
+        }
+    }
+
+    sqlite3 *raw_db = nullptr;
+    ASSERT_EQ(sqlite3_open(test_db_name.c_str(), &raw_db), SQLITE_OK);
+    sqlite3_stmt *stmt = nullptr;
+    int prep_rc = sqlite3_prepare_v2(raw_db, "SELECT COUNT(*) FROM telemetry;", -1, &stmt, nullptr);
+    ASSERT_EQ(prep_rc, SQLITE_OK) << sqlite3_errmsg(raw_db);
+
+    int step_rc = sqlite3_step(stmt);
+    ASSERT_EQ(step_rc, SQLITE_ROW);
+    int row_count = sqlite3_column_int(stmt, 0);
+
+    sqlite3_finalize(stmt);
+    sqlite3_close(raw_db);
+
+    EXPECT_EQ(row_count, kPendingRows);
+}
+
+// =========================================================================
+// 7. KalmanFilter & ByteTracker Tests (Motion Prediction & 2-Stage Assoc)
+// =========================================================================
+
+/**
+ * @test KalmanFilterTest.PredictsConstantVelocityMotion
+ * @brief Verifies that KalmanFilter learns velocity and predicts motion during coasting.
+ *
+ * Initiates a 40x80 bounding box moving at constant (+10, +5) px/frame over 5 updates,
+ * then calls predict() without an observation and verifies the predicted center advances.
+ */
+TEST(KalmanFilterTest, PredictsConstantVelocityMotion) {
+    KalmanFilter kf;
+    kf.initiate(cv::Rect2f(100.0f, 100.0f, 40.0f, 80.0f));
+    EXPECT_TRUE(kf.is_initialized());
+
+    for (int i = 1; i <= 5; ++i) {
+        (void)kf.predict();
+        kf.update(cv::Rect2f(100.0f + i * 10.0f, 100.0f + i * 5.0f, 40.0f, 80.0f));
+    }
+
+    cv::Rect2f before = kf.get_box();
+    cv::Rect2f predicted = kf.predict();
+    EXPECT_GT(predicted.x, before.x);
+    EXPECT_GT(predicted.y, before.y);
+    EXPECT_GT(predicted.width, 0.0f);
+    EXPECT_GT(predicted.height, 0.0f);
+}
+
+/**
+ * @test KalmanFilterTest.ClampsDegenerateDimensionsSafely
+ * @brief Ensures degenerate/zero boxes do not produce NaNs or negative dimensions.
+ */
+TEST(KalmanFilterTest, ClampsDegenerateDimensionsSafely) {
+    KalmanFilter kf;
+    EXPECT_FALSE(kf.is_initialized());
+    EXPECT_EQ(kf.predict().area(), 0.0f);
+
+    kf.initiate(cv::Rect2f(0.0f, 0.0f, 0.0f, 0.0f));
+    EXPECT_FALSE(kf.is_initialized());
+
+    kf.initiate(cv::Rect2f(50.0f, 50.0f, 20.0f, 40.0f));
+    EXPECT_TRUE(kf.is_initialized());
+    cv::Rect2f pred = kf.predict();
+    EXPECT_GT(pred.width, 0.0f);
+    EXPECT_GT(pred.height, 0.0f);
+}
+
+/**
+ * @test ByteTrackerTest.RecoversOccludedTrackViaLowConfidenceDetection
+ * @brief Verifies Stage-2 ByteTrack association preserves track ID on low-confidence boxes.
+ */
+TEST(ByteTrackerTest, RecoversOccludedTrackViaLowConfidenceDetection) {
+    ByteTrackConfig cfg;
+    cfg.high_thresh = 0.50f;
+    cfg.low_thresh = 0.10f;
+    cfg.match_thresh = 0.30f;
+    ByteTracker tracker(cfg);
+
+    Detection high_det{0, "person", 0.85f, cv::Rect(100, 100, 50, 100)};
+    auto t1 = tracker.update({high_det});
+    ASSERT_EQ(t1.size(), 1u);
+    int initial_id = t1[0].track_id;
+
+    // Occlusion causes confidence to drop to 0.20 (below high_thresh, above low_thresh)
+    Detection low_det{0, "person", 0.20f, cv::Rect(105, 102, 50, 100)};
+    auto t2 = tracker.update({low_det});
+    ASSERT_EQ(t2.size(), 1u);
+    EXPECT_EQ(t2[0].track_id, initial_id);
+    EXPECT_EQ(t2[0].lost_frames, 0);
+}
+
+/**
+ * @test ByteTrackerTest.DoesNotSpawnNewTrackFromLowConfidenceNoise
+ * @brief Verifies unmatched low-confidence detections never create new tracks.
+ */
+TEST(ByteTrackerTest, DoesNotSpawnNewTrackFromLowConfidenceNoise) {
+    ByteTrackConfig cfg;
+    cfg.high_thresh = 0.50f;
+    cfg.low_thresh = 0.10f;
+    ByteTracker tracker(cfg);
+
+    Detection noise{0, "person", 0.20f, cv::Rect(200, 200, 50, 100)};
+    auto tracks = tracker.update({noise});
+    EXPECT_TRUE(tracks.empty());
+}
+
+/**
+ * @test ByteTrackerTest.MaintainsCoastingDuringBriefDropoutAndPurgesAfterBuffer
+ * @brief Verifies Kalman coasting up to max_coast_frames and purging after track_buffer.
+ */
+TEST(ByteTrackerTest, MaintainsCoastingDuringBriefDropoutAndPurgesAfterBuffer) {
+    ByteTrackConfig cfg;
+    cfg.high_thresh = 0.50f;
+    cfg.low_thresh = 0.10f;
+    cfg.max_coast_frames = 2;
+    cfg.track_buffer = 4;
+    ByteTracker tracker(cfg);
+
+    Detection det{2, "car", 0.90f, cv::Rect(100, 100, 80, 60)};
+    auto t1 = tracker.update({det});
+    ASSERT_EQ(t1.size(), 1u);
+    int track_id = t1[0].track_id;
+
+    // Lost frames 1 and 2: should still coast in output
+    auto c1 = tracker.update({});
+    ASSERT_EQ(c1.size(), 1u);
+    EXPECT_EQ(c1[0].lost_frames, 1);
+
+    auto c2 = tracker.update({});
+    ASSERT_EQ(c2.size(), 1u);
+    EXPECT_EQ(c2[0].lost_frames, 2);
+
+    // Lost frame 3 (> max_coast_frames=2): hidden from output, but still in track_buffer
+    auto c3 = tracker.update({});
+    EXPECT_TRUE(c3.empty());
+
+    // Frame 4: reappears before track_buffer=4 expires -> recovers same ID
+    auto r1 = tracker.update({det});
+    ASSERT_EQ(r1.size(), 1u);
+    EXPECT_EQ(r1[0].track_id, track_id);
+
+    // Now drop out for 5 frames (> track_buffer=4) -> purged, new ID assigned on return
+    for (int i = 0; i < 5; ++i) {
+        (void)tracker.update({});
+    }
+    auto r2 = tracker.update({det});
+    ASSERT_EQ(r2.size(), 1u);
+    EXPECT_GT(r2[0].track_id, track_id);
+}
+
+/**
+ * @test DetectorTest.RTDETR_L_ExecutionAndDetection
+ * @brief Validates RT-DETR-l NMS-free inference when rtdetr-l model weights exist locally.
+ */
+TEST(DetectorTest, RTDETR_L_ExecutionAndDetection) {
+    std::string engine_path = resolve_test_path("models/rtdetr-l_fp16.engine");
+    std::string onnx_path = resolve_test_path("models/rtdetr-l.onnx");
+
+    if (!std::filesystem::exists(engine_path) && !std::filesystem::exists(onnx_path)) {
+        GTEST_SKIP() << "rtdetr-l weights not present locally (run models/build_engine.py --model rtdetr-l).";
+    }
+
+    DetectorConfig cfg;
+    cfg.model_path = std::filesystem::exists(engine_path) ? engine_path : onnx_path;
+    cfg.onnx_path = std::filesystem::exists(onnx_path) ? onnx_path : "";
+    cfg.architecture = "RTDETR";
+    cfg.backend = "AUTO";
+    cfg.use_cuda = true;
+    cfg.input_width = 640;
+    cfg.input_height = 640;
+    cfg.score_threshold = 0.25f;
+    cfg.confidence_threshold = 0.25f;
+
+    Detector detector(cfg);
+    cv::Mat frame = load_sample_test_frame();
+    ASSERT_FALSE(frame.empty());
+
+    auto detections = detector.detect(frame);
+    for (const auto& det : detections) {
+        EXPECT_GE(det.confidence, 0.25f);
+        EXPECT_GT(det.box.width, 0);
+        EXPECT_GT(det.box.height, 0);
+        EXPECT_FALSE(det.class_name.empty());
+    }
 }
