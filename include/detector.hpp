@@ -29,6 +29,7 @@ enum class BackendType {
 struct DetectorConfig {
     std::string model_path{"models/yolov8n_fp16.engine"};
     std::string onnx_path{""}; // Optional explicit fallback ONNX path
+    std::string architecture{"AUTO"}; // "AUTO", "YOLO", "RTDETR"
     int input_width{640};
     int input_height{640};
     float score_threshold{0.30f};
@@ -77,7 +78,9 @@ private:
 #endif
     bool init_onnx_cpu(const std::string& onnx_path);
 
-    std::vector<Detection> postprocess(const cv::Mat& detections, const cv::Size& orig_size);
+    [[nodiscard]] bool is_rtdetr(int dim1, int dim2) const noexcept;
+    [[nodiscard]] cv::Mat format_output_matrix(float* raw_data, int dim1, int dim2) const;
+    std::vector<Detection> postprocess(const cv::Mat& detections, const cv::Size& orig_size, bool rtdetr_mode);
 
     DetectorConfig config_;
     BackendType active_backend_{BackendType::ONNX_CPU};
@@ -93,6 +96,8 @@ private:
     std::string trt_output_name_{"output0"};
     size_t trt_input_elements_{0};
     size_t trt_output_elements_{0};
+    int trt_output_dim1_{84};
+    int trt_output_dim2_{8400};
     std::vector<float> trt_host_output_;
     std::unique_ptr<nvinfer1::IRuntime, TRTDeleter> trt_runtime_{nullptr};
     std::unique_ptr<nvinfer1::ICudaEngine, TRTDeleter> trt_engine_{nullptr};
@@ -100,9 +105,11 @@ private:
 #endif
 
     // ONNX Runtime resources
-    Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "EdgeStream_YOLOv8"};
+    Ort::Env env_{ORT_LOGGING_LEVEL_WARNING, "EdgeStream_Detector"};
     Ort::SessionOptions session_options_;
     std::unique_ptr<Ort::Session> ort_session_{nullptr};
+    std::string ort_input_name_{"images"};
+    std::string ort_output_name_{"output0"};
     bool is_fp16_model_{false};
 
     // OpenCV DNN CPU fallback

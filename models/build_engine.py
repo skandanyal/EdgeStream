@@ -24,7 +24,9 @@ try:
     import tensorrt as trt
 except ImportError:
     print("[ERROR] TensorRT Python package not found.")
-    print("Ensure you have activated your virtual environment (e.g., 'dl312') with TensorRT installed.")
+    print(
+        "Ensure you have activated your virtual environment (e.g., 'dl312') with TensorRT installed."
+    )
     sys.exit(1)
 
 
@@ -34,7 +36,9 @@ def get_models_dir() -> Path:
     return current_script.parent
 
 
-def export_to_onnx(model_spec: str, precision: str, imgsz: int, output_dir: Path) -> Path:
+def export_to_onnx(
+    model_spec: str, precision: str, imgsz: int, output_dir: Path
+) -> Path:
     """
     Exports a PyTorch / Ultralytics model specification to an ONNX graph.
     If the file is already an ONNX model, returns the path directly.
@@ -55,41 +59,58 @@ def export_to_onnx(model_spec: str, precision: str, imgsz: int, output_dir: Path
         print(f"[INFO] Found existing ONNX graph: {std_onnx}")
         return std_onnx
 
-    print(f"[INFO] Exporting '{model_spec}' to ONNX format (precision={precision}, imgsz={imgsz})...")
+    print(
+        f"[INFO] Exporting '{model_spec}' to ONNX format (precision={precision}, imgsz={imgsz})..."
+    )
+    is_rtdetr = "rtdetr" in Path(model_spec).stem.lower()
     try:
-        from ultralytics import YOLO
+        if is_rtdetr:
+            from ultralytics import RTDETR
+
+            model_cls = RTDETR
+        else:
+            from ultralytics import YOLO
+
+            model_cls = YOLO
     except ImportError:
-        print("[ERROR] 'ultralytics' package is required to export PyTorch weights to ONNX.")
-        print("Please install via 'pip install ultralytics' or supply an existing .onnx file directly.")
+        print(
+            "[ERROR] 'ultralytics' package is required to export PyTorch weights to ONNX."
+        )
+        print(
+            "Please install via 'pip install ultralytics' or supply an existing .onnx file directly."
+        )
         sys.exit(1)
 
     # Resolve .pt weight file path
-    pt_path = candidate_path if candidate_path.suffix.lower() == ".pt" else output_dir / f"{model_spec}.pt"
+    pt_path = (
+        candidate_path
+        if candidate_path.suffix.lower() == ".pt"
+        else output_dir / f"{model_spec}.pt"
+    )
     if not pt_path.exists():
         pt_path = Path(f"{model_spec}.pt")
 
-    yolo = YOLO(str(pt_path) if pt_path.exists() else model_spec)
-    is_half = (precision == "fp16")
+    model = model_cls(str(pt_path) if pt_path.exists() else model_spec)
+    is_half = precision == "fp16"
 
-    exported_file = yolo.export(
-        format="onnx",
-        imgsz=imgsz,
-        half=is_half,
-        dynamic=False,
-        opset=17
+    exported_file = model.export(
+        format="onnx", imgsz=imgsz, half=is_half, dynamic=False, opset=17
     )
 
     exported_path = Path(exported_file)
     target_path = output_dir / exported_path.name
     if exported_path.resolve() != target_path.resolve():
         import shutil
+
         shutil.move(str(exported_path), str(target_path))
         return target_path
 
     return exported_path
 
 
-def build_tensorrt_engine(onnx_path: Path, engine_path: Path, workspace_gb: int = 2) -> bool:
+def build_tensorrt_engine(
+    onnx_path: Path, engine_path: Path, workspace_gb: int = 2
+) -> bool:
     """
     Compiles an ONNX model into a serialized TensorRT engine plan.
     """
@@ -98,7 +119,9 @@ def build_tensorrt_engine(onnx_path: Path, engine_path: Path, workspace_gb: int 
         return False
 
     print(f"\n[INFO] Compiling TensorRT Engine for your local GPU architecture...")
-    print(f"[INFO] Source ONNX:     {onnx_path} ({onnx_path.stat().st_size / (1024 * 1024):.1f} MB)")
+    print(
+        f"[INFO] Source ONNX:     {onnx_path} ({onnx_path.stat().st_size / (1024 * 1024):.1f} MB)"
+    )
     print(f"[INFO] Target Engine:   {engine_path}")
     print(f"[INFO] Workspace Limit: {workspace_gb} GB")
     print(f"[INFO] Profiling GPU kernel tactics (takes ~30-60 seconds)...")
@@ -138,7 +161,9 @@ def interactive_prompt() -> tuple[str, str, int, int]:
     print("EdgeStream TensorRT Model Engine Builder")
     print("Configure your target model specifications:\n")
 
-    model = input("  Model name or path (e.g., yolov8n, yolov8s, path/to/model.onnx) [yolov8n]: ").strip()
+    model = input(
+        "  Model name or path (e.g., yolov8n, yolov8s, rtdetr-l, path/to/model.onnx) [yolov8n]: "
+    ).strip()
     if not model:
         model = "yolov8n"
 
@@ -160,50 +185,58 @@ def main():
         description="EdgeStream TensorRT Engine Compiler: Builds hardware-accelerated .engine plans from model specs."
     )
     parser.add_argument(
-        "-m", "--model",
+        "-m",
+        "--model",
         type=str,
         default=None,
-        help="Model specification: model name (e.g. yolov8n, yolov8s) or path to .pt / .onnx file."
+        help="Model specification: model name (e.g. yolov8n, yolov8s) or path to .pt / .onnx file.",
     )
     parser.add_argument(
         "--onnx",
         type=str,
         default=None,
-        help="Direct path to an existing ONNX model file."
+        help="Direct path to an existing ONNX model file.",
     )
     parser.add_argument(
-        "-p", "--precision",
+        "-p",
+        "--precision",
         type=str,
         choices=["fp16", "fp32"],
         default="fp16",
-        help="Inference precision (default: fp16)."
+        help="Inference precision (default: fp16).",
     )
     parser.add_argument(
-        "-s", "--imgsz",
+        "-s",
+        "--imgsz",
         type=int,
         default=640,
-        help="Square input dimension for the model tensor (default: 640)."
+        help="Square input dimension for the model tensor (default: 640).",
     )
     parser.add_argument(
-        "-w", "--workspace",
+        "-w",
+        "--workspace",
         type=int,
         default=2,
-        help="Maximum GPU workspace memory limit in gigabytes (default: 2)."
+        help="Maximum GPU workspace memory limit in gigabytes (default: 2).",
     )
     parser.add_argument(
-        "-o", "--output-dir",
+        "-o",
+        "--output-dir",
         type=str,
         default=None,
-        help="Output directory where .engine plans will be stored (defaults to models/)."
+        help="Output directory where .engine plans will be stored (defaults to models/).",
     )
     parser.add_argument(
-        "--interactive", "-i",
+        "--interactive",
+        "-i",
         action="store_true",
-        help="Run in interactive prompt mode."
+        help="Run in interactive prompt mode.",
     )
 
     args = parser.parse_args()
-    models_dir = Path(args.output_dir).resolve() if args.output_dir else get_models_dir()
+    models_dir = (
+        Path(args.output_dir).resolve() if args.output_dir else get_models_dir()
+    )
 
     # Determine execution mode: CLI arguments or interactive prompts
     if args.interactive or (args.model is None and args.onnx is None):

@@ -63,6 +63,10 @@ std::string Detector::resolve_engine_candidate(const std::string& path) {
         candidates.push_back((dir / "yolov8n_sm86_fp16.engine").string());
     } else if (stem.find("yolov8s") != std::string::npos) {
         candidates.push_back((dir / "yolov8s_fp16.engine").string());
+    } else if (stem.find("rtdetr-l") != std::string::npos) {
+        candidates.push_back((dir / "rtdetr-l_fp16.engine").string());
+        candidates.push_back((dir / "rtdetr-l_f16.engine").string());
+        candidates.push_back((dir / "rtdetr-l.engine").string());
     }
 
     for (const auto& cand : candidates) {
@@ -101,6 +105,10 @@ std::string Detector::resolve_onnx_candidate(const std::string& model_path, cons
         candidates.push_back((dir / "yolov8n_int8.onnx").string());
     } else if (stem.find("yolov8s") != std::string::npos) {
         candidates.push_back((dir / "yolov8s.onnx").string());
+    } else if (stem.find("rtdetr-l") != std::string::npos) {
+        candidates.push_back((dir / "rtdetr-l.onnx").string());
+        candidates.push_back((dir / "rtdetr-l_f16.onnx").string());
+        candidates.push_back((dir / "rtdetr-l_f32.onnx").string());
     }
 
     for (const auto& cand : candidates) {
@@ -255,7 +263,15 @@ bool Detector::init_tensorrt(const std::string& engine_path) {
     }
 
     trt_input_elements_ = 1 * 3 * config_.input_height * config_.input_width;
-    trt_output_elements_ = 1 * 84 * 8400; // YOLOv8 [1, 84, 8400]
+    auto out_dims = trt_engine_->getTensorShape(trt_output_name_.c_str());
+    if (out_dims.nbDims >= 3 && out_dims.d[1] > 0 && out_dims.d[2] > 0) {
+        trt_output_dim1_ = static_cast<int>(out_dims.d[1]);
+        trt_output_dim2_ = static_cast<int>(out_dims.d[2]);
+    } else {
+        trt_output_dim1_ = is_rtdetr(300, 84) ? 300 : 84;
+        trt_output_dim2_ = is_rtdetr(300, 84) ? 84 : 8400;
+    }
+    trt_output_elements_ = static_cast<size_t>(trt_output_dim1_) * static_cast<size_t>(trt_output_dim2_);
 
     cudaError_t err_in = cudaMalloc(&d_input_, trt_input_elements_ * sizeof(float));
     cudaError_t err_out = cudaMalloc(&d_output_, trt_output_elements_ * sizeof(float));
@@ -292,6 +308,10 @@ bool Detector::init_onnx_cuda(const std::string& onnx_path) {
     auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
     is_fp16_model_ = (tensor_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
 
+    Ort::AllocatorWithDefaultOptions allocator;
+    ort_input_name_ = ort_session_->GetInputNameAllocated(0, allocator).get();
+    ort_output_name_ = ort_session_->GetOutputNameAllocated(0, allocator).get();
+
     active_backend_ = BackendType::ONNX_CUDA;
     active_model_path_ = onnx_path;
     return true;
@@ -322,6 +342,10 @@ bool Detector::init_onnx_cpu(const std::string& onnx_path) {
         auto tensor_info = type_info.GetTensorTypeAndShapeInfo();
         is_fp16_model_ = (tensor_info.GetElementType() == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT16);
 
+        Ort::AllocatorWithDefaultOptions allocator;
+        ort_input_name_ = ort_session_->GetInputNameAllocated(0, allocator).get();
+        ort_output_name_ = ort_session_->GetOutputNameAllocated(0, allocator).get();
+
         active_backend_ = BackendType::ONNX_CPU;
         active_model_path_ = onnx_path;
         return true;
@@ -342,6 +366,25 @@ std::string Detector::get_backend_name() const {
     return "Unknown";
 }
 
+bool Detector::is_rtdetr(int dim1, int dim2) const noexcept {
+    if (config_.architecture == "RTDETR") return true;
+    if (config_.architecture == "YOLO") return false;
+    if (active_model_path_.find("rtdetr") != std::string::npos ||
+        config_.model_path.find("rtdetr") != std::string::npos) {
+        return true;
+    }
+    // RT-DETR outputs [1, 300, 84] (queries x (4 + classes)) whereas YOLOv8 outputs [1, 84, 8400]
+    return (dim1 == 300 && dim2 < 300);
+}
+
+cv::Mat Detector::format_output_matrix(float* raw_data, int dim1, int dim2) const {
+    cv::Mat raw_mat(dim1, dim2, CV_32F, raw_data);
+    if (is_rtdetr(dim1, dim2)) {
+        return raw_mat.clone();
+    }
+    return raw_mat.t();
+}
+
 std::vector<Detection> Detector::detect(const cv::Mat& frame) {
     if (frame.empty()) return {};
 
@@ -351,6 +394,7 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
                            cv::Scalar(), true, false);
 
     cv::Mat detections;
+    bool rtdetr_mode = false;
 
 #if defined(EDGESTREAM_HAS_TENSORRT) && defined(EDGESTREAM_HAS_CUDA)
     if (active_backend_ == BackendType::TENSORRT_ENGINE && trt_context_) {
@@ -364,9 +408,8 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
                         cudaMemcpyDeviceToHost, cuda_stream_);
         cudaStreamSynchronize(cuda_stream_);
 
-        // YOLOv8 output is [1, 84, 8400] -> transpose to [8400, 84]
-        cv::Mat raw_mat(84, 8400, CV_32F, trt_host_output_.data());
-        detections = raw_mat.t();
+        rtdetr_mode = is_rtdetr(trt_output_dim1_, trt_output_dim2_);
+        detections = format_output_matrix(trt_host_output_.data(), trt_output_dim1_, trt_output_dim2_);
 
     } else
 #endif
@@ -402,8 +445,8 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
             );
         }
 
-        const char* input_names[] = {"images"};
-        const char* output_names[] = {"output0"};
+        const char* input_names[] = {ort_input_name_.c_str()};
+        const char* output_names[] = {ort_output_name_.c_str()};
 
         auto output_tensors = ort_session_->Run(
             Ort::RunOptions{nullptr},
@@ -412,6 +455,10 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
         );
 
         auto out_type_info = output_tensors[0].GetTensorTypeAndShapeInfo();
+        auto out_shape = out_type_info.GetShape();
+        int dim1 = (out_shape.size() >= 3 && out_shape[1] > 0) ? static_cast<int>(out_shape[1]) : 84;
+        int dim2 = (out_shape.size() >= 3 && out_shape[2] > 0) ? static_cast<int>(out_shape[2]) : 8400;
+
         std::vector<float> fp32_output;
         float* raw_output = nullptr;
 
@@ -427,8 +474,8 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
             raw_output = output_tensors[0].GetTensorMutableData<float>();
         }
 
-        cv::Mat raw_mat(84, 8400, CV_32F, raw_output);
-        detections = raw_mat.t();
+        rtdetr_mode = is_rtdetr(dim1, dim2);
+        detections = format_output_matrix(raw_output, dim1, dim2);
 
     } else {
         // 3. OpenCV DNN CPU Forward Pass
@@ -436,19 +483,25 @@ std::vector<Detection> Detector::detect(const cv::Mat& frame) {
         std::vector<cv::Mat> outputs;
         net_.forward(outputs, net_.getUnconnectedOutLayersNames());
         cv::Mat output_data = outputs[0];
-        cv::Mat raw_mat(output_data.size[1], output_data.size[2], CV_32F, output_data.ptr<float>());
-        detections = raw_mat.t();
+        int dim1 = output_data.size[1];
+        int dim2 = output_data.size[2];
+        rtdetr_mode = is_rtdetr(dim1, dim2);
+        detections = format_output_matrix(output_data.ptr<float>(), dim1, dim2);
     }
 
-    return postprocess(detections, frame.size());
+    return postprocess(detections, frame.size(), rtdetr_mode);
 }
 
-std::vector<Detection> Detector::postprocess(const cv::Mat& detections, const cv::Size& orig_size) {
-    const int rows = detections.rows;       // 8400
-    const int dimensions = detections.cols; // 84
+std::vector<Detection> Detector::postprocess(const cv::Mat& detections, const cv::Size& orig_size, bool rtdetr_mode) {
+    const int rows = detections.rows;       // 8400 (YOLO) or 300 (RT-DETR)
+    const int dimensions = detections.cols; // 84 (4 bbox + 80 classes)
 
-    const float x_factor = static_cast<float>(orig_size.width) / static_cast<float>(config_.input_width);
-    const float y_factor = static_cast<float>(orig_size.height) / static_cast<float>(config_.input_height);
+    const float x_factor = rtdetr_mode
+                               ? static_cast<float>(orig_size.width)
+                               : static_cast<float>(orig_size.width) / static_cast<float>(config_.input_width);
+    const float y_factor = rtdetr_mode
+                               ? static_cast<float>(orig_size.height)
+                               : static_cast<float>(orig_size.height) / static_cast<float>(config_.input_height);
 
     std::vector<int> class_ids;
     std::vector<float> confidences;
@@ -485,6 +538,23 @@ std::vector<Detection> Detector::postprocess(const cv::Mat& detections, const cv
                 boxes.emplace_back(left, top, width, height);
             }
         }
+    }
+
+    if (rtdetr_mode) {
+        // RT-DETR is NMS-free (set-predicted queries); filter directly by score_threshold
+        std::vector<Detection> results;
+        results.reserve(boxes.size());
+        for (size_t i = 0; i < boxes.size(); ++i) {
+            if (confidences[i] < config_.score_threshold) continue;
+            Detection det;
+            det.class_id = class_ids[i];
+            det.class_name = (det.class_id >= 0 && det.class_id < static_cast<int>(labels_.size()))
+                                 ? labels_[det.class_id] : "unknown";
+            det.confidence = confidences[i];
+            det.box = boxes[i];
+            results.push_back(std::move(det));
+        }
+        return results;
     }
 
     std::vector<int> nms_indices;
